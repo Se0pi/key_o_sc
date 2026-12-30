@@ -1,5 +1,11 @@
 name: Deploy to GitHub Pages
 
+# 이 저장소는 SHA-256 object format을 사용합니다.
+# actions/checkout 은 내부에서 `git init` 을 실행하는데 기본값이 sha1이라
+# GIT_DEFAULT_HASH=sha256 을 지정해야 fetch가 성공합니다.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 on:
   push:
     branches: [main]
@@ -38,4 +44,5 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
 
