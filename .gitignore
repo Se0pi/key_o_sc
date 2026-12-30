@@ -1,9 +1,6 @@
 node_modules/
-.wrangler/
-.dev.vars
 tests/*.sqlite
 tests/*.sqlite-*
-tests/_downloaded.csv
-tests/_local.csv
+__pycache__/
 .DS_Store
 Thumbs.db

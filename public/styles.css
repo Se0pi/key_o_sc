@@ -230,11 +230,6 @@ svg {
   background: var(--black);
   color: #fff;
 }
-.type-takeout {
-  background: #fff;
-  color: var(--black);
-  border: 1px solid var(--black);
-}
 
 .btn {
   height: 42px;
@@ -466,13 +461,7 @@ svg {
 .cta-dine:hover {
   background: #1c1c1c;
 }
-.cta-takeout {
-  background: #fff;
-  color: var(--black);
-}
-.cta-takeout:hover {
-  background: var(--surface-2);
-}
+
 .cta-icon {
   width: 56px;
   height: 56px;
@@ -488,10 +477,7 @@ svg {
 .cta-dine .cta-icon {
   background: rgba(255, 255, 255, 0.14);
 }
-.cta-takeout .cta-icon {
-  background: var(--black);
-  color: #fff;
-}
+
 .cta-text {
   display: flex;
   flex-direction: column;
@@ -537,9 +523,7 @@ svg {
 .cta-dine .cta-arrow {
   background: rgba(255, 255, 255, 0.14);
 }
-.cta-takeout .cta-arrow {
-  background: var(--surface-2);
-}
+
 .welcome-foot {
   margin-top: 22px;
   font-size: 13.5px;
@@ -826,10 +810,11 @@ svg {
 .menu-card.soldout {
   cursor: not-allowed;
 }
-.menu-card.soldout .menu-art,
+.menu-card.soldout .menu-art {
+  opacity: 0.38;
+}
 .menu-card.soldout .menu-info {
-  filter: grayscale(1);
-  opacity: 0.32;
+  opacity: 0.4;
 }
 .menu-card.soldout:active {
   transform: none;
@@ -2454,7 +2439,6 @@ svg {
   transition: width 0.3s ease;
 }
 .split-bar .dine { background: var(--black); }
-.split-bar .takeout { background: #b3b3b3; }
 .split-legend {
   display: flex;
   gap: 14px;
@@ -2474,7 +2458,6 @@ svg {
   display: inline-block;
 }
 .split-legend i.dine { background: var(--black); }
-.split-legend i.takeout { background: #b3b3b3; }
 .split-legend b {
   font-family: var(--font-mono);
   font-weight: 800;
@@ -2576,33 +2559,6 @@ svg {
   color: var(--gray-3);
   padding: 10px;
   line-height: 1.5;
-}
-.csv-desc {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--gray-2);
-  line-height: 1.55;
-}
-.csv-desc b {
-  color: var(--ink);
-  font-weight: 800;
-}
-.csv-btn {
-  height: 48px;
-  border-radius: 2px;
-  font-size: 15px;
-  margin-top: auto;
-}
-.csv-meta {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--gray-2);
-}
-.csv-meta b {
-  font-family: var(--font-mono);
-  color: var(--black);
 }
 .field-label {
   font-size: 11.5px;
@@ -3387,4 +3343,587 @@ svg {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+/* ============================================================
+   v2 추가분 — 먹고가기 전용 · 인원수 선택 · 주문자 이름 · 컬러 사진 · Supabase
+   (무신사 화이트&블랙 모노크롬 유지 · 호출 현황판은 위 .view-board 스코프 그대로)
+   ============================================================ */
+
+/* 메뉴 사진 (자연색 · 필터 없음) */
+.menu-art.has-photo {
+  background: #f2f2f2;
+  padding: 0;
+}
+.menu-photo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  border-radius: 0;
+}
+.ma-photo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* 환영 화면 — 큰 단일 ‘먹고가기 / 주문 시작하기’ CTA */
+.cta-single {
+  display: flex;
+  width: min(880px, 100%);
+  margin-top: clamp(20px, 3.8vh, 34px);
+}
+.cta-primary {
+  width: 100%;
+  height: clamp(190px, 30vh, 250px);
+  padding: 28px 32px;
+}
+.cta-primary .cta-title {
+  font-size: clamp(40px, 4.4vw, 58px);
+}
+.cta-primary .cta-desc {
+  font-size: 18px;
+  opacity: 0.82;
+  margin-top: 10px;
+}
+.cta-primary .cta-icon {
+  width: 62px;
+  height: 62px;
+}
+.cta-primary .cta-icon svg {
+  width: 32px;
+  height: 32px;
+}
+.cta-primary .cta-arrow {
+  width: 50px;
+  height: 50px;
+  right: 26px;
+  top: 26px;
+}
+.cta-primary .cta-arrow svg {
+  width: 24px;
+  height: 24px;
+}
+
+/* 인원수 선택 화면 */
+.view-party {
+  position: relative;
+  height: 100vh;
+  height: 100dvh;
+  background: #ffffff;
+  color: var(--black);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.party-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0 40px 26px;
+  text-align: center;
+}
+.party-title {
+  font-size: clamp(40px, 5vw, 64px);
+  font-weight: 800;
+  letter-spacing: -0.05em;
+  line-height: 1.05;
+  margin-top: 12px;
+  color: var(--black);
+  word-break: keep-all;
+}
+.party-sub {
+  margin-top: 12px;
+  font-size: clamp(16px, 1.45vw, 19px);
+  font-weight: 500;
+  color: var(--gray-1);
+  line-height: 1.5;
+}
+.party-sub b {
+  color: var(--black);
+  font-weight: 800;
+}
+.party-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+  width: min(880px, 100%);
+  margin-top: clamp(18px, 3.4vh, 30px);
+}
+.party-opt {
+  height: clamp(96px, 15vh, 126px);
+  border: 2px solid var(--black);
+  border-radius: 0;
+  background: #fff;
+  color: var(--black);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  transition: background 0.12s, color 0.12s, transform 0.08s;
+}
+.party-opt:hover {
+  background: var(--surface-2);
+}
+.party-opt:active {
+  transform: scale(0.97);
+}
+.party-opt.active {
+  background: var(--black);
+  color: #fff;
+}
+.party-opt .party-num {
+  font-family: var(--font-mono);
+  font-size: clamp(38px, 4.4vw, 54px);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.05em;
+}
+.party-opt .party-unit {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  opacity: 0.85;
+}
+.party-stepper {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  width: min(880px, 100%);
+  justify-content: center;
+}
+.party-step-btn {
+  width: 54px;
+  height: 54px;
+  border: 2px solid var(--black);
+  border-radius: 0;
+  background: #fff;
+  color: var(--black);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.party-step-btn:hover:not(:disabled) {
+  background: var(--black);
+  color: #fff;
+}
+.party-step-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+.party-step-btn svg {
+  width: 22px;
+  height: 22px;
+}
+.party-value {
+  min-width: 116px;
+  height: 54px;
+  border: 2px solid var(--black);
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 14px;
+}
+.party-value b {
+  font-family: var(--font-mono);
+  font-size: 30px;
+  font-weight: 800;
+  line-height: 54px;
+  letter-spacing: -0.04em;
+}
+.party-value span {
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--gray-1);
+}
+.party-step-hint {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gray-2);
+  margin-left: 6px;
+}
+.party-confirm {
+  margin-top: clamp(16px, 3vh, 26px);
+  width: min(880px, 100%);
+  height: 76px;
+  border: none;
+  border-radius: 0;
+  background: var(--black);
+  color: #fff;
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  transition: background 0.12s, transform 0.08s;
+}
+.party-confirm:hover {
+  background: #1c1c1c;
+}
+.party-confirm:active {
+  transform: scale(0.988);
+}
+.party-confirm svg {
+  width: 24px;
+  height: 24px;
+}
+.party-back {
+  margin-top: 14px;
+  border: none;
+  background: none;
+  color: var(--gray-1);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+}
+.party-back:hover {
+  color: var(--black);
+}
+.party-back svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* 주문 화면 헤더 — 인원수 칩 (탭하면 변경) */
+.party-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 12px;
+  border: 1.5px solid var(--black);
+  border-radius: 0;
+  background: #fff;
+  color: var(--black);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.12s, color 0.12s;
+}
+.party-chip:hover {
+  background: var(--surface-2);
+}
+.party-chip svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.party-chip b {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 800;
+}
+.party-chip-sep {
+  color: var(--gray-3);
+  font-weight: 700;
+}
+.party-chip-edit {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gray-2);
+  border-left: 1px solid var(--line);
+  padding-left: 7px;
+  margin-left: 1px;
+}
+.party-chip > svg:last-child {
+  width: 13px;
+  height: 13px;
+  color: var(--gray-2);
+}
+
+/* 장바구니 — 인원 변경 버튼 · 주문자 이름 (크게 · 필수) */
+.cart-party-edit {
+  margin-left: auto;
+  border: none;
+  background: none;
+  color: var(--gray-2);
+  font-size: 12px;
+  font-weight: 800;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  padding: 4px 2px;
+}
+.cart-party-edit:hover {
+  color: var(--black);
+}
+.cart-name-block {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 11px 11px;
+  border: 2px solid var(--black);
+  border-radius: 2px;
+  background: #fff;
+  transition: background 0.12s, box-shadow 0.12s;
+}
+.cart-name-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cart-name-label {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--black);
+}
+.cart-name-label em {
+  font-style: normal;
+  color: var(--black);
+  font-weight: 800;
+}
+.cart-name-help {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gray-2);
+  letter-spacing: -0.01em;
+}
+.cart-name-input {
+  width: 100%;
+  height: 56px;
+  padding: 0 14px;
+  border: 2px solid var(--black);
+  border-radius: 2px;
+  background: #fff;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--black);
+  outline: none;
+}
+.cart-name-input::placeholder {
+  color: var(--gray-3);
+  font-weight: 600;
+  font-size: 17px;
+}
+.cart-name-input:focus {
+  box-shadow: inset 0 0 0 2px var(--black);
+  background: #fff;
+}
+.cart-name-error {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  background: var(--black);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  padding: 6px 11px;
+  border-radius: 2px;
+}
+.cart-name-error svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.cart-name-block.invalid {
+  background: #f5f5f5;
+  box-shadow: inset 0 0 0 1px var(--black);
+}
+.cart-name-block.invalid .cart-name-input {
+  background: #fff;
+  box-shadow: inset 0 0 0 2px var(--black);
+}
+.cart-name-block.invalid .cart-name-error {
+  display: inline-flex;
+}
+.cart-name-block.shake {
+  animation: nameShake 0.36s ease;
+}
+@keyframes nameShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-6px); }
+  40% { transform: translateX(6px); }
+  60% { transform: translateX(-4px); }
+  80% { transform: translateX(4px); }
+}
+
+/* 완료 화면 — 주문자 이름 · 인원수 */
+.complete-meta {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  flex-wrap: wrap;
+}
+.complete-meta b {
+  color: var(--black);
+  font-weight: 800;
+}
+.complete-meta i {
+  font-style: normal;
+  color: var(--gray-3);
+  font-weight: 700;
+}
+
+/* 관리자 칸반 — 인원수 배지 · 주문자 이름 크게 */
+.kcard-party {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--black);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  border-radius: 2px;
+  flex: none;
+  white-space: nowrap;
+}
+.kcard-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  color: var(--black);
+  min-width: 0;
+}
+.kcard-name svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  color: var(--gray-2);
+}
+.kcard-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 관리자 헤더 — 띵동! 테스트 버튼 */
+.btn-compact {
+  height: 42px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+/* 통계·설정 — Supabase 카드 */
+.scard-desc {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gray-2);
+  line-height: 1.55;
+}
+.scard-desc b {
+  color: var(--ink);
+  font-weight: 800;
+}
+.scard-desc code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--black);
+  background: var(--surface-2);
+  padding: 1px 5px;
+  border-radius: 2px;
+}
+.supa-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 2px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--black);
+}
+.supa-status .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fff;
+  border: 1.5px solid var(--black);
+  flex: none;
+}
+.supa-status.on {
+  background: var(--black);
+  border-color: var(--black);
+  color: #fff;
+}
+.supa-status.on .dot {
+  background: #fff;
+  border-color: #fff;
+  animation: pulseDot 1.8s ease-out infinite;
+}
+.supa-status .supa-src {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  opacity: 0.68;
+  white-space: nowrap;
+}
+.split-legend .party-legend {
+  margin-left: auto;
+}
+
+/* 호출 현황판 — 소리 버튼 · 호출 타일 주문자 이름 (보드 스코프 전용) */
+.view-board .board-top .icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFE9A8;
+  border: 1.5px solid rgba(255, 188, 13, 0.45);
+}
+.view-board .board-top .icon-btn:hover {
+  background: #FFBC0D;
+  border-color: #FFBC0D;
+  color: #231F20;
+}
+.view-board .board-top .icon-btn.off {
+  color: rgba(255, 233, 168, 0.55);
+}
+.view-board .bp-num.called.has-name {
+  height: 148px;
+  padding: 8px 22px 12px;
+  font-size: 62px;
+}
+.view-board .bp-num.called .bp-name {
+  font-family: var(--font-sans);
+  font-size: 24px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  color: #231F20;
+  opacity: 1;
+  margin-top: 9px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

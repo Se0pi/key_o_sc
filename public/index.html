@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
   <meta name="theme-color" content="#ffffff">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="축제 부스 무료 배부 키오스크 — 먹고가기/포장하기 주문과 실시간 주문번호 호출">
+  <meta name="description" content="축제 부스 무료 배부 키오스크 — 먹고가기 주문과 실시간 주문번호 호출">
   <title>축제 부스 키오스크</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
@@ -14,6 +14,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700;800&display=swap">
   <link rel="stylesheet" href="./styles.css">
+  <!-- Supabase JS v2 (CDN) · 오프라인이면 로드에 실패해도 로컬 모드로 동작합니다 -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js" defer></script>
+  <script src="./config.js" defer></script>
+  <script src="./app.js" defer></script>
 </head>
 <body>
   <div id="app"></div>
@@ -22,6 +26,5 @@
   <noscript>
     <div style="padding:24px;font-family:sans-serif">이 키오스크는 JavaScript가 필요합니다. 브라우저에서 JavaScript를 켜 주세요.</div>
   </noscript>
-  <script src="./app.js"></script>
 </body>
 </html>

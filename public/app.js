@@ -1,26 +1,32 @@
 /* ============================================================
    축제 부스 키오스크 · app.js (프레임워크 없는 단일 파일)
    ------------------------------------------------------------
-   · 서브 태블릿 (/?mode=sub)   : 환영 → 주문 → 주문번호(완료)
+   · 서브 태블릿 (/?mode=sub)   : 환영 → 인원수 → 주문(메뉴·주문자 이름) → 주문번호(완료)
    · 메인 태블릿 (/?mode=admin) : PIN 잠금 → 주문 관리 / 메뉴·품절 / 통계·설정
-   · 호출 현황판 (/?mode=board) : 준비 중 / 완료 호출 번호 전광판
-   · 모든 메뉴는 무료 배부 — 가격·결제 UI 없이 주문번호 중심으로 동작합니다.
-   · Cloudflare Pages Functions + D1 (/api/*) 이 있으면 자동으로 클라우드 동기화,
-     없으면(정적 서버·오프라인) localStorage + BroadcastChannel 로 로컬 동작합니다.
+   · 호출 현황판 (/?mode=board) : 준비 중 / “가지러 오세요!” 호출 번호 전광판
+   · 먹고가기(dine-in) 100% · 모든 메뉴 무료 배부 — 가격·결제 UI 없음
+   · Supabase(config.js 또는 관리자 설정)가 연결되면 Realtime 으로 두 태블릿이
+     실시간 동기화되고, 미연결·오프라인이면 localStorage + BroadcastChannel 로
+     로컬 동작합니다.
    ============================================================ */
 (function () {
   'use strict';
 
   // ====== 상수 ======
-  var STORAGE_KEY = 'festival-kiosk-v1';
+  var STORAGE_KEY = 'festival-kiosk-v2';
   var SOUND_KEY = 'festival-kiosk-sound';
-  var ADMIN_PIN_KEY = 'festival-kiosk-admin-pin';
-  var BOARD_PIN_KEY = 'festival-kiosk-board-pin';
+  var ADMIN_PIN_KEY = 'festival-kiosk-admin-auth';
+  var BOARD_PIN_KEY = 'festival-kiosk-board-auth';
+  var SUPABASE_CFG_KEY = 'festival-kiosk-supabase-cfg';
   var CHANNEL_NAME = 'festival-kiosk-sync';
-  var POLL_MS = 1500;
+  var POLL_MS = 5000;
+  var SUPA_RETRY_MS = 30000;
   var AUTO_RESET_SEC = 8;
   var DEFAULT_BOOTH = '축제 부스';
-  var DEFAULT_PIN = '1234';
+  // 기본 스태프 PIN 의 SHA-256 해시 (평문 PIN 은 코드·UI·DB 어디에도 저장하지 않습니다)
+  var DEFAULT_PIN_HASH = 'cd2d44c931be8534bd5fa86f9d3cd8117537783d070895848e969e98791109b3';
+  var MAX_PARTY = 20;
+  var PARTY_PRESETS = [1, 2, 3, 4, 5, 6];
   var TEMPS = [null, 'ICE', 'HOT', 'ICE · HOT'];
   var TRANSITIONS = {
     new: ['making', 'cancelled'],
@@ -30,7 +36,6 @@
     cancelled: [],
   };
   var STATUS_LABEL = { new: '대기중', making: '제조중', done: '완료', picked_up: '수령완료', cancelled: '취소' };
-  var TYPE_LABEL = { dine_in: '먹고가기', takeout: '포장하기' };
 
   // ====== 작은 UI 아이콘 (24px 선 아이콘) ======
   function ic(paths, extra) {
@@ -47,7 +52,6 @@
     gear: ic('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>'),
     lock: ic('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
     dine: ic('<path d="M4 3v6a2 2 0 0 0 4 0V3"/><path d="M6 3v18"/><path d="M15 3c-1.5 1.5-2 4-2 6s.5 3 2 3v9"/><path d="M15 3c1.5 1.5 2 4 2 6s-.5 3-2 3"/>'),
-    takeout: ic('<path d="M6 8h12l1 12H5L6 8Z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/>'),
     soundOn: ic('<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/>'),
     soundOff: ic('<path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m16 9 5 5"/><path d="m21 9-5 5"/>'),
     back: ic('<path d="M19 12H5"/><path d="m12 19-7-7 7-7"/>'),
@@ -60,7 +64,6 @@
     check: ic('<path d="m5 12 5 5L20 7"/>'),
     refresh: ic('<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/>'),
     copy: ic('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
-    download: ic('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>'),
     board: ic('<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>'),
     user: ic('<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>'),
     bell: ic('<path d="M3 11v2a1 1 0 0 0 1 1h2l5 4V6L6 10H4a1 1 0 0 0-1 1Z"/><path d="M14 8a6 6 0 0 1 0 8"/><path d="M17 5a10 10 0 0 1 0 14"/>'),
@@ -74,6 +77,8 @@
     store: ic('<path d="M3 9 4.5 4h15L21 9"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8h14v-8"/>'),
     link: ic('<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>'),
     inbox: ic('<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.3a2 2 0 0 0-1.8 1.1Z"/>'),
+    cloud: ic('<path d="M17.5 19a4.5 4.5 0 0 0 .5-8.97A6.5 6.5 0 0 0 5.2 11.5 3.75 3.75 0 0 0 6.5 19Z"/>'),
+    edit: ic('<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>'),
     alert: ic('<path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>'),
   };
 
@@ -284,6 +289,7 @@
 
   function safeIcon(m) {
     if (m && ICONS[m.icon]) return m.icon;
+    if (m && ICONS[m.id]) return m.id;
     return m && m.category === 'snack' ? 'snack' : 'cup';
   }
   function iconSvg(name) {
@@ -315,15 +321,40 @@
       return Math.random().toString(16).slice(2) + Date.now().toString(16);
     }
   }
-  function cleanMemo(v) {
+  function cleanText(v, maxLen) {
     if (typeof v !== 'string') return '';
-    return v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 30);
+    return v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen || 30);
+  }
+  function cleanName(v) {
+    // 주문자 이름: 제어문자 제거 · 공백 정리 · 최대 20자
+    return cleanText(typeof v === 'string' ? v : '', 20);
   }
   function clampStock(v) {
     if (v === '' || v === null || v === undefined) return null;
     var n = Number(v);
     if (!Number.isFinite(n)) return null;
     return Math.max(0, Math.min(9999, Math.floor(n)));
+  }
+  function clampParty(v) {
+    var n = Number(v);
+    if (!Number.isFinite(n)) return 1;
+    n = Math.floor(n);
+    if (n < 1) return 1;
+    if (n > MAX_PARTY) return MAX_PARTY;
+    return n;
+  }
+  function sanitizeImageUrl(u) {
+    var s = String(u === null || u === undefined ? '' : u).trim();
+    if (!s) return '';
+    if (/^(javascript|data|vbscript):/i.test(s)) return '';
+    if (/^https?:\/\//i.test(s)) return s.slice(0, 500);
+    return s.replace(/^\.?\//, '').slice(0, 200);
+  }
+  function menuImageSrc(m) {
+    var u = sanitizeImageUrl(m && m.imageUrl);
+    if (!u) return '';
+    if (/^https?:\/\//i.test(u)) return u;
+    return basePath() + u;
   }
   function elapsedText(createdAt) {
     var ms = Math.max(0, Date.now() - new Date(createdAt).getTime());
@@ -342,9 +373,6 @@
     if (p.charAt(p.length - 1) !== '/') p += '/';
     return p;
   }
-  function apiUrl(path) {
-    return basePath() + String(path || '').replace(/^\/+/, '');
-  }
   function subUrl() { return location.origin + basePath() + '?mode=sub'; }
   function adminUrl() { return location.origin + basePath() + '?mode=admin'; }
 
@@ -356,15 +384,101 @@
   }
   ApiError.prototype = Object.create(Error.prototype);
 
+  // ====== SHA-256 (순수 JS · 오프라인/비보안 컨텍스트에서도 동작) ======
+  var SHA_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+  function utf8Bytes(str) {
+    if (window.TextEncoder) {
+      try { return Array.prototype.slice.call(new TextEncoder().encode(str)); } catch (_) {}
+    }
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(++i);
+        var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+  function sha256Hex(input) {
+    var bytes = utf8Bytes(String(input === null || input === undefined ? '' : input));
+    var h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    var hi = Math.floor(bitLen / 0x100000000), lo = bitLen >>> 0;
+    bytes.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255, (lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+    var w = new Array(64);
+    for (var off = 0; off < bytes.length; off += 64) {
+      var i;
+      for (i = 0; i < 16; i++) {
+        w[i] = ((bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) | (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3]) | 0;
+      }
+      for (i = 16; i < 64; i++) {
+        var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        var s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+      for (i = 0; i < 64; i++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (hh + S1 + ch + SHA_K[i] + w[i]) | 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var t2 = (S0 + maj) | 0;
+        hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      h[0] = (h[0] + a) | 0; h[1] = (h[1] + b) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
+      h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + hh) | 0;
+    }
+    return h.map(function (x) { return ('00000000' + (x >>> 0).toString(16)).slice(-8); }).join('');
+  }
+
+  function withTimeout(promise, ms) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        resolve({ data: null, error: { message: '요청 시간이 초과되었습니다', code: 'TIMEOUT' } });
+      }, ms || 9000);
+      Promise.resolve(promise).then(function (res) {
+        if (done) return;
+        done = true; clearTimeout(timer); resolve(res || { data: null, error: null });
+      }, function (err) {
+        if (done) return;
+        done = true; clearTimeout(timer);
+        resolve({ data: null, error: { message: (err && err.message) || 'network error', code: 'NETWORK' } });
+      });
+    });
+  }
+
   // ====== 상태 ======
   var S = {
-    mode: 'local',
-    sync: 'local',
+    mode: 'local',          // 'supabase' | 'local'
+    sync: 'local',          // 'supabase' | 'reconnecting' | 'local'
     state: null,
     lastRev: -1,
+    lastSig: '',
     page: 'sub',
-    subView: 'welcome',
-    cart: { type: 'dine_in', items: {}, memo: '' },
+    subView: 'welcome',     // 'welcome' | 'party' | 'order' | 'complete'
+    partyFrom: 'welcome',   // 'welcome' | 'order'
+    cart: { partySize: 1, items: {}, customerName: '' },
+    nameError: false,
     cat: 'all',
     activeOrderId: null,
     completeDeadline: null,
@@ -385,6 +499,11 @@
     boothInput: null,
     pinNew: '',
     pinNew2: '',
+    supaUrlInput: null,
+    supaKeyInput: null,
+    chimeCount: 0,
+    lastChimeAt: 0,
+    nextSupaTry: 0,
   };
 
   var bc = null;
@@ -399,25 +518,25 @@
     try { if (bc) bc.postMessage({ t: Date.now() }); } catch (_) {}
   }
 
-  // ====== 로컬 백엔드 (localStorage · 서버 없이 동작) ======
+  // ====== 로컬 백엔드 (localStorage · Supabase 미연결 시) ======
   function seedMenu() {
     return [
-      { id: 'icetea', name: '아이스티', category: 'drink', icon: 'icetea', temp: 'ICE', price: 0, soldOut: false, stock: null, sort: 1 },
-      { id: 'choco', name: '초코라떼', category: 'drink', icon: 'choco', temp: 'ICE · HOT', price: 0, soldOut: false, stock: null, sort: 2 },
-      { id: 'strawberry', name: '딸기라떼', category: 'drink', icon: 'strawberry', temp: 'ICE', price: 0, soldOut: false, stock: null, sort: 3 },
-      { id: 'puffed', name: '뻥튀기', category: 'snack', icon: 'puffed', temp: null, price: 0, soldOut: false, stock: null, sort: 4 },
-      { id: 'gummy', name: '하리보', category: 'snack', icon: 'gummy', temp: null, price: 0, soldOut: false, stock: null, sort: 5 },
+      { id: 'icetea', name: '아이스티', category: 'drink', icon: 'icetea', description: '시원한 레몬 아이스티', imageUrl: 'images/iced-tea.jpg', temp: 'ICE', price: 0, soldOut: false, stock: null, sort: 1 },
+      { id: 'choco', name: '초코라떼', category: 'drink', icon: 'choco', description: '진하고 부드러운 초코 라떼', imageUrl: 'images/choco-latte.jpg', temp: 'ICE · HOT', price: 0, soldOut: false, stock: null, sort: 2 },
+      { id: 'strawberry', name: '딸기라떼', category: 'drink', icon: 'strawberry', description: '달콤한 딸기 크림 라떼', imageUrl: 'images/strawberry-latte.jpg', temp: 'ICE', price: 0, soldOut: false, stock: null, sort: 3 },
+      { id: 'puffed', name: '뻥튀기', category: 'snack', icon: 'puffed', description: '바삭한 옛날 뻥튀기', imageUrl: 'images/ppungtwigi.jpg', temp: null, price: 0, soldOut: false, stock: null, sort: 4 },
+      { id: 'gummy', name: '하리보', category: 'snack', icon: 'gummy', description: '알록달록 젤리 하리보', imageUrl: 'images/haribo.jpg', temp: null, price: 0, soldOut: false, stock: null, sort: 5 },
     ];
   }
   function localRead() {
     var s = null;
     try { s = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch (_) { s = null; }
     if (!s || !Array.isArray(s.menu) || !Array.isArray(s.orders)) {
-      s = { rev: 1, boothName: DEFAULT_BOOTH, pin: DEFAULT_PIN, menu: seedMenu(), orders: [], counter: { day: todayKst(), lastNo: 0 } };
+      s = { rev: 1, boothName: DEFAULT_BOOTH, pinHash: DEFAULT_PIN_HASH, menu: seedMenu(), orders: [], counter: { day: todayKst(), lastNo: 0 } };
       localWrite(s);
     }
     if (!s.counter) s.counter = { day: todayKst(), lastNo: 0 };
-    if (!s.pin) s.pin = DEFAULT_PIN;
+    if (!s.pinHash) s.pinHash = DEFAULT_PIN_HASH;
     if (!s.boothName) s.boothName = DEFAULT_BOOTH;
     return s;
   }
@@ -436,17 +555,15 @@
       rev: s.rev,
       day: today,
       boothName: s.boothName,
+      adminPinHash: s.pinHash,
       menu: s.menu.slice().sort(function (a, b) { return (a.sort || 0) - (b.sort || 0); }),
       orders: orders,
     };
   }
-  function localVerifyPin(pin) { return String(pin) === String(localRead().pin); }
 
-  function localCreateOrder(payload) {
-    var s = localRead();
-    var type = payload.type === 'takeout' ? 'takeout' : payload.type === 'dine_in' ? 'dine_in' : null;
-    if (!type) throw new ApiError(400, '주문 유형이 올바르지 않습니다.');
-    var items = Array.isArray(payload.items) ? payload.items : [];
+  // 장바구니 항목을 현재 메뉴 기준으로 검증하고 주문 라인을 만듭니다. (로컬 · Supabase 공용)
+  function buildOrderLines(payload, menu) {
+    var items = Array.isArray(payload && payload.items) ? payload.items : [];
     if (!items.length) throw new ApiError(400, '메뉴를 선택해 주세요.');
     if (items.length > 30) throw new ApiError(400, '한 번에 담을 수 있는 메뉴 종류를 초과했습니다.');
     var merged = new Map();
@@ -457,7 +574,7 @@
       if (!Number.isInteger(qty) || qty < 1 || qty > 20) throw new ApiError(400, '수량은 한 품목당 1~20개까지 선택할 수 있습니다.');
       merged.set(it.id.trim(), (merged.get(it.id.trim()) || 0) + qty);
     }
-    var menuById = new Map(s.menu.map(function (m) { return [m.id, m]; }));
+    var menuById = new Map(menu.map(function (m) { return [m.id, m]; }));
     var unavailable = [], lines = [], totalQty = 0;
     merged.forEach(function (q, id) {
       if (q > 20) throw new ApiError(400, '한 품목은 최대 20개까지 주문할 수 있습니다.');
@@ -469,22 +586,34 @@
       totalQty += q;
     });
     if (unavailable.length) throw new ApiError(409, '품절된 메뉴가 있습니다: ' + unavailable.join(', '), 'SOLD_OUT');
+    return { lines: lines, totalQty: totalQty, menuById: menuById };
+  }
+
+  function localCreateOrder(payload) {
+    var name = cleanName(payload && payload.customer_name);
+    if (!name) throw new ApiError(400, '이름을 입력해 주세요.');
+    var party = clampParty(payload && payload.party_size);
+    var s = localRead();
+    var built = buildOrderLines(payload, s.menu);
+    var lines = built.lines, totalQty = built.totalQty, menuById = built.menuById;
 
     var now = new Date().toISOString();
     lines.forEach(function (line) {
       var m = menuById.get(line.id);
-      if (m.stock !== null) {
-        m.stock = Math.max(0, m.stock - line.qty);
-        if (m.stock <= 0) m.soldOut = true;
+      var target = s.menu.find(function (x) { return x.id === m.id; });
+      if (target && target.stock !== null && target.stock !== undefined) {
+        target.stock = Math.max(0, target.stock - line.qty);
+        if (target.stock <= 0) target.soldOut = true;
       }
     });
     var today = todayKst();
     if (!s.counter || s.counter.day !== today) s.counter = { day: today, lastNo: 0 };
     s.counter.lastNo += 1;
     var order = {
-      id: 'ord_' + uid(), orderNo: s.counter.lastNo, day: today, type: type, status: 'new',
-      items: lines, totalQty: totalQty, totalPrice: 0, memo: cleanMemo(payload.memo),
-      createdAt: now, updatedAt: now, doneAt: null, pickedUpAt: null,
+      id: 'ord_' + uid(), orderNo: s.counter.lastNo, day: today,
+      partySize: party, party_size: party, customerName: name,
+      status: 'new', items: lines, totalQty: totalQty, totalPrice: 0,
+      createdAt: now, updatedAt: now, doneAt: null, calledAt: null, pickedUpAt: null,
     };
     s.orders.push(order);
     s.rev += 1;
@@ -494,15 +623,15 @@
 
   function localPatchOrder(id, status) {
     var s = localRead();
-    var o = s.orders.find(function (x) { return x.id === id; });
+    var o = s.orders.find(function (x) { return String(x.id) === String(id); });
     if (!o) throw new ApiError(404, '주문을 찾을 수 없습니다.');
     if (o.status === status) return { ok: true, order: o, rev: s.rev };
     var allowed = TRANSITIONS[o.status] || [];
     if (allowed.indexOf(status) === -1) throw new ApiError(409, '현재 상태에서는 그 상태로 변경할 수 없습니다.');
     var now = new Date().toISOString();
-    if (status === 'done') o.doneAt = now;
+    if (status === 'done') { o.doneAt = now; o.calledAt = now; }
     if (status === 'picked_up') o.pickedUpAt = now;
-    if (status === 'new' || status === 'making') { o.doneAt = null; o.pickedUpAt = null; }
+    if (status === 'new' || status === 'making') { o.doneAt = null; o.calledAt = null; o.pickedUpAt = null; }
     if (status === 'cancelled') {
       o.pickedUpAt = null;
       o.items.forEach(function (it) {
@@ -525,15 +654,17 @@
     if (!Array.isArray(items) || !items.length) throw new ApiError(400, '메뉴는 최소 1개 이상 있어야 합니다.');
     var seen = {};
     var menu = items.map(function (it, i) {
-      var name = cleanMemo(it.name).slice(0, 24);
+      var name = cleanText(it.name, 24);
       if (!name) throw new ApiError(400, (i + 1) + '번째 메뉴의 이름이 비어 있습니다.');
-      var id = it.id && /^[a-z0-9_-]{1,32}$/i.test(it.id) && !seen[it.id] ? it.id : 'item_' + uid().slice(0, 8);
+      var id = it.id && /^[a-z0-9_-]{1,40}$/i.test(it.id) && !seen[it.id] ? it.id : 'item_' + uid().slice(0, 8);
       while (seen[id]) id = 'item_' + uid().slice(0, 8);
       seen[id] = true;
       var category = it.category === 'snack' ? 'snack' : 'drink';
       return {
         id: id, name: name, category: category,
-        icon: ICONS[it.icon] ? it.icon : (category === 'drink' ? 'cup' : 'snack'),
+        icon: ICONS[it.icon] ? it.icon : (ICONS[id] ? id : (category === 'drink' ? 'cup' : 'snack')),
+        description: cleanText(it.description, 60),
+        imageUrl: sanitizeImageUrl(it.imageUrl),
         temp: TEMPS.indexOf(it.temp) !== -1 ? it.temp : null,
         price: 0, soldOut: !!it.soldOut, stock: clampStock(it.stock), sort: i + 1,
       };
@@ -546,15 +677,15 @@
 
   function localPutSettings(body) {
     var s = localRead();
-    if (body.boothName !== undefined) {
-      var bn = cleanMemo(body.boothName).slice(0, 24);
+    if (body && body.boothName !== undefined) {
+      var bn = cleanText(body.boothName, 24);
       if (!bn) throw new ApiError(400, '부스 이름을 입력해 주세요.');
       s.boothName = bn;
     }
-    if (body.newPin !== undefined && body.newPin !== null && body.newPin !== '') {
+    if (body && body.newPin !== undefined && body.newPin !== null && body.newPin !== '') {
       var np = String(body.newPin).trim();
       if (!/^\d{4,8}$/.test(np)) throw new ApiError(400, 'PIN은 숫자 4~8자리로 입력해 주세요.');
-      s.pin = np;
+      s.pinHash = sha256Hex(np);
     }
     s.rev += 1;
     localWrite(s);
@@ -570,96 +701,352 @@
     return { ok: true, rev: s.rev };
   }
 
-  // ====== API 계층 (cloud ↔ local) ======
-  async function cloudFetch(url, opts) {
-    opts = opts || {};
-    var headers = {};
-    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-    if (opts.pin !== undefined) headers['X-Admin-Pin'] = opts.pin;
-    var res;
-    try {
-      res = await fetch(apiUrl(url), {
-        method: opts.method || 'GET',
-        headers: headers,
-        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-        cache: 'no-store',
-      });
-    } catch (_) {
-      throw new ApiError(0, '네트워크 연결을 확인해 주세요.', 'NETWORK');
-    }
-    var data = null;
-    try { data = await res.json(); } catch (_) { data = null; }
-    if (!res.ok || !data || data.ok === false) {
-      throw new ApiError(res.status, (data && data.error) || '요청 실패 (' + res.status + ')', data && data.code);
-    }
-    return data;
+  // ====== Supabase 설정 · 클라이언트 ======
+  function cleanCfg(o) {
+    var url = String((o && o.url) || '').trim().replace(/\/+$/, '');
+    var key = String((o && o.key) || '').trim();
+    return { url: url, key: key };
   }
-
-  function isStaticGitHubPages() {
-    // GitHub Pages(정적 호스팅)에는 /api/* Functions가 없으므로 불필요한 404 요청을 보내지 않고 바로 로컬 모드로 동작합니다.
-    return /\.github\.io$/i.test(location.hostname || '');
+  function readBakedCfg() {
+    var c = window.KIOSK_CONFIG || {};
+    return cleanCfg({ url: c.SUPABASE_URL, key: c.SUPABASE_ANON_KEY });
   }
-
-  async function detectBackend() {
-    if (isStaticGitHubPages()) {
-      S.mode = 'local';
-      S.sync = 'local';
-      return;
-    }
+  function readSavedCfg() {
     try {
-      var ctrl = new AbortController();
-      var timer = setTimeout(function () { ctrl.abort(); }, 2500);
-      var res = await fetch(apiUrl('api/health'), { cache: 'no-store', signal: ctrl.signal, headers: { Accept: 'application/json' } });
-      clearTimeout(timer);
-      var ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.indexOf('application/json') !== -1) {
-        var j = await res.json();
-        if (j && j.ok && j.db) { S.mode = 'cloud'; S.sync = 'cloud'; return; }
-      }
+      var j = JSON.parse(localStorage.getItem(SUPABASE_CFG_KEY) || 'null');
+      if (j && j.disabled) return { disabled: true };
+      if (j && j.url && j.key) return cleanCfg({ url: j.url, key: j.key });
     } catch (_) {}
-    S.mode = 'local';
-    S.sync = 'local';
+    return null;
+  }
+  function activeCfg() {
+    var saved = readSavedCfg();
+    if (saved && saved.disabled) return { url: '', key: '', source: 'none' };
+    if (saved) return { url: saved.url, key: saved.key, source: 'saved' };
+    var baked = readBakedCfg();
+    if (baked.url && baked.key) return { url: baked.url, key: baked.key, source: 'baked' };
+    return { url: '', key: '', source: 'none' };
+  }
+  function supaLibReady() {
+    return !!(window.supabase && typeof window.supabase.createClient === 'function');
+  }
+  function makeSupaClient(cfg) {
+    if (!cfg || !cfg.url || !cfg.key) return { client: null, reason: 'no-config' };
+    if (!supaLibReady()) return { client: null, reason: 'no-lib' };
+    try {
+      var client = window.supabase.createClient(cfg.url, cfg.key, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+        realtime: { params: { eventsPerSecond: 5 } },
+      });
+      return { client: client, reason: '' };
+    } catch (e) {
+      return { client: null, reason: (e && e.message) || 'init-failed' };
+    }
+  }
+  function disposeClient(client) {
+    if (!client) return;
+    try { if (typeof client.removeAllChannels === 'function') client.removeAllChannels(); } catch (_) {}
+  }
+  async function connectSupabase(cfg) {
+    var made = makeSupaClient(cfg);
+    if (!made.client) return { ok: false, reason: made.reason };
+    var probe = await withTimeout(made.client.from('kiosk_settings').select('key').limit(1), 9000);
+    if (probe.error) {
+      disposeClient(made.client);
+      var m = String(probe.error.message || '');
+      if (/Could not find the table|PGRST205|schema cache/i.test(m)) m = 'tables-missing';
+      return { ok: false, reason: m || 'query-failed' };
+    }
+    S.supa = made.client;
+    S.supaCfg = cfg;
+    return { ok: true };
   }
 
+  function mapMenuRow(r) {
+    return {
+      id: String(r.id),
+      name: String(r.name || ''),
+      category: r.category === 'snack' ? 'snack' : 'drink',
+      description: String(r.description || ''),
+      imageUrl: sanitizeImageUrl(r.image_url !== undefined ? r.image_url : r.imageUrl),
+      temp: (function () { var t = r.badge !== undefined ? r.badge : r.temp; return TEMPS.indexOf(t) !== -1 ? t : null; })(),
+      soldOut: !!(r.sold_out !== undefined ? r.sold_out : r.soldOut),
+      stock: r.stock === null || r.stock === undefined || r.stock === '' ? null : clampStock(r.stock),
+      sort: Number(r.sort_order !== undefined ? r.sort_order : r.sort) || 0,
+      price: 0,
+    };
+  }
+  function mapOrderRow(r) {
+    var items = Array.isArray(r.items) ? r.items : [];
+    var party = clampParty(r.party_size !== undefined ? r.party_size : r.partySize);
+    var tq = Number(r.total_qty !== undefined ? r.total_qty : r.totalQty);
+    if (!Number.isFinite(tq) || tq <= 0) tq = items.reduce(function (a, it) { return a + (Number(it && it.qty) || 0); }, 0);
+    var created = r.created_at || r.createdAt || new Date().toISOString();
+    var called = r.called_at !== undefined ? r.called_at : (r.calledAt || null);
+    return {
+      id: String(r.id),
+      orderNo: Number(r.order_number !== undefined ? r.order_number : r.orderNo),
+      day: String(r.business_date || r.day || todayKst()),
+      partySize: party,
+      party_size: party,
+      customerName: cleanName(r.customer_name !== undefined ? r.customer_name : (r.customerName || '')),
+      items: items,
+      memo: r.memo || '',
+      status: r.status || 'new',
+      totalQty: tq,
+      totalPrice: 0,
+      createdAt: created,
+      updatedAt: r.updated_at || r.updatedAt || created,
+      calledAt: called,
+      doneAt: r.done_at !== undefined ? r.done_at : called,
+      pickedUpAt: r.picked_up_at || null,
+    };
+  }
+
+  async function fetchSupaView(client) {
+    var today = todayKst();
+    var qMenu = client.from('kiosk_menu').select('*').order('sort_order', { ascending: true });
+    var qOrders = client.from('kiosk_orders').select('*')
+      .or('business_date.eq.' + today + ',status.in.(new,making,done)')
+      .order('created_at', { ascending: true });
+    var qSet = client.from('kiosk_settings').select('key,value');
+    var res = await Promise.all([withTimeout(qMenu, 9000), withTimeout(qOrders, 9000), withTimeout(qSet, 9000)]);
+    for (var i = 0; i < res.length; i++) {
+      if (res[i].error) throw res[i].error;
+    }
+    var settings = {};
+    (res[2].data || []).forEach(function (row) { settings[row.key] = row.value; });
+    return {
+      rev: 0,
+      day: today,
+      boothName: settings.booth_name || DEFAULT_BOOTH,
+      adminPinHash: settings.admin_pin_hash || DEFAULT_PIN_HASH,
+      menu: (res[0].data || []).map(mapMenuRow),
+      orders: (res[1].data || []).map(mapOrderRow),
+    };
+  }
+
+  async function supaCreateOrder(payload) {
+    var client = S.supa;
+    if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
+    var name = cleanName(payload && payload.customer_name);
+    if (!name) throw new ApiError(400, '이름을 입력해 주세요.');
+    var party = clampParty(payload && payload.party_size);
+    var menu = (S.state && S.state.menu) || [];
+    var built = buildOrderLines(payload, menu);
+    var lines = built.lines, menuById = built.menuById;
+    var today = todayKst();
+
+    var rpc = await withTimeout(client.rpc('next_order_number', { p_date: today }), 9000);
+    if (rpc.error) throw new ApiError(500, rpc.error.message || '주문번호를 발급하지 못했습니다.');
+    var orderNo = Number(rpc.data);
+    if (!Number.isFinite(orderNo) || orderNo <= 0) throw new ApiError(500, '주문번호를 발급하지 못했습니다.');
+
+    var ins = await withTimeout(
+      client.from('kiosk_orders').insert({
+        order_number: orderNo,
+        business_date: today,
+        party_size: party,
+        customer_name: name,
+        items: lines,
+        status: 'new',
+      }).select('*').single(),
+      9000
+    );
+    if (ins.error || !ins.data) throw new ApiError(500, (ins.error && ins.error.message) || '주문을 저장하지 못했습니다.');
+
+    // 재고 관리 중인 메뉴는 남은 수량 차감 (베스트 에포트)
+    for (var i = 0; i < lines.length; i++) {
+      var m = menuById.get(lines[i].id);
+      if (m && m.stock !== null && m.stock !== undefined) {
+        var left = Math.max(0, m.stock - lines[i].qty);
+        try {
+          await withTimeout(client.from('kiosk_menu').update({ stock: left, sold_out: left <= 0 }).eq('id', m.id), 7000);
+        } catch (_) {}
+      }
+    }
+    return { ok: true, order: mapOrderRow(ins.data) };
+  }
+
+  async function supaPatchOrder(id, status) {
+    var client = S.supa;
+    if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
+    var o = S.state.orders.find(function (x) { return String(x.id) === String(id); });
+    if (!o) throw new ApiError(404, '주문을 찾을 수 없습니다.');
+    if (o.status === status) return { ok: true };
+    var allowed = TRANSITIONS[o.status] || [];
+    if (allowed.indexOf(status) === -1) throw new ApiError(409, '현재 상태에서는 그 상태로 변경할 수 없습니다.');
+    var patch = { status: status };
+    if (status === 'done') patch.called_at = new Date().toISOString();
+    if (status === 'new' || status === 'making') patch.called_at = null;
+    var res = await withTimeout(client.from('kiosk_orders').update(patch).eq('id', o.id), 9000);
+    if (res.error) throw new ApiError(500, res.error.message || '상태를 변경하지 못했습니다.');
+    if (status === 'cancelled') {
+      // 취소 시 재고 복구 (베스트 에포트)
+      for (var i = 0; i < o.items.length; i++) {
+        var it = o.items[i];
+        var m = (S.state.menu || []).find(function (x) { return x.id === it.id; });
+        if (m && m.stock !== null && m.stock !== undefined) {
+          var back = m.stock + (Number(it.qty) || 0);
+          try {
+            await withTimeout(client.from('kiosk_menu').update({ stock: back, sold_out: false }).eq('id', m.id), 7000);
+          } catch (_) {}
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  async function supaResetOrders() {
+    var client = S.supa;
+    if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
+    var res = await withTimeout(client.rpc('reset_kiosk_day', { p_date: todayKst() }), 9000);
+    if (res.error) throw new ApiError(500, res.error.message || '초기화하지 못했습니다.');
+    return { ok: true };
+  }
+
+  async function supaPutMenu(items) {
+    var client = S.supa;
+    if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
+    if (!Array.isArray(items) || !items.length) throw new ApiError(400, '메뉴는 최소 1개 이상 있어야 합니다.');
+    var seen = {};
+    var rows = items.map(function (it, i) {
+      var name = cleanText(it.name, 24);
+      if (!name) throw new ApiError(400, (i + 1) + '번째 메뉴의 이름이 비어 있습니다.');
+      var id = it.id && /^[a-z0-9_-]{1,40}$/i.test(it.id) && !seen[it.id] ? it.id : 'item_' + uid().slice(0, 8);
+      while (seen[id]) id = 'item_' + uid().slice(0, 8);
+      seen[id] = true;
+      var category = it.category === 'snack' ? 'snack' : 'drink';
+      return {
+        id: id,
+        name: name,
+        category: category,
+        description: cleanText(it.description, 60),
+        image_url: sanitizeImageUrl(it.imageUrl),
+        badge: TEMPS.indexOf(it.temp) !== -1 ? it.temp : null,
+        sold_out: !!it.soldOut,
+        stock: clampStock(it.stock),
+        sort_order: i + 1,
+      };
+    });
+    var up = await withTimeout(client.from('kiosk_menu').upsert(rows, { onConflict: 'id' }), 9000);
+    if (up.error) throw new ApiError(500, up.error.message || '메뉴를 저장하지 못했습니다.');
+    var keep = {};
+    rows.forEach(function (r) { keep[r.id] = true; });
+    var removed = ((S.state && S.state.menu) || []).map(function (m) { return m.id; }).filter(function (id) { return !keep[id]; });
+    if (removed.length) {
+      var del = await withTimeout(client.from('kiosk_menu').delete().in('id', removed), 9000);
+      if (del.error) throw new ApiError(500, del.error.message || '메뉴를 저장하지 못했습니다.');
+    }
+    return { ok: true };
+  }
+
+  async function supaPutSettings(body) {
+    var client = S.supa;
+    if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
+    var rows = [];
+    if (body && body.boothName !== undefined) {
+      var bn = cleanText(body.boothName, 24);
+      if (!bn) throw new ApiError(400, '부스 이름을 입력해 주세요.');
+      rows.push({ key: 'booth_name', value: bn });
+    }
+    if (body && body.newPin !== undefined && body.newPin !== null && body.newPin !== '') {
+      var np = String(body.newPin).trim();
+      if (!/^\d{4,8}$/.test(np)) throw new ApiError(400, 'PIN은 숫자 4~8자리로 입력해 주세요.');
+      rows.push({ key: 'admin_pin_hash', value: sha256Hex(np) });
+    }
+    if (!rows.length) return { ok: true };
+    var up = await withTimeout(client.from('kiosk_settings').upsert(rows, { onConflict: 'key' }), 9000);
+    if (up.error) throw new ApiError(500, up.error.message || '설정을 저장하지 못했습니다.');
+    return { ok: true };
+  }
+
+  function currentPinHash() {
+    return (S.state && S.state.adminPinHash) || DEFAULT_PIN_HASH;
+  }
   async function verifyPin(pin) {
     if (!pin) return false;
-    if (S.mode === 'local') return localVerifyPin(pin);
+    return sha256Hex(String(pin)) === currentPinHash();
+  }
+
+  // ====== Realtime 구독 (Supabase postgres_changes) ======
+  function startRealtime() {
+    stopRealtime();
+    if (S.mode !== 'supabase' || !S.supa) return;
     try {
-      var j = await cloudFetch('/api/admin/verify', { method: 'POST', body: { pin: pin } });
-      return !!(j && j.ok);
-    } catch (e) {
-      if (e && e.status === 401) return false;
-      throw e;
+      var ch = S.supa.channel('kiosk-live-' + Math.random().toString(36).slice(2, 8));
+      var onChange = function () { scheduleRealtimeRefresh(); };
+      ch.on('postgres_changes', { event: '*', schema: 'public', table: 'kiosk_orders' }, onChange)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'kiosk_menu' }, onChange)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'kiosk_settings' }, onChange)
+        .subscribe(function (status) {
+          if (status === 'SUBSCRIBED') {
+            S.realtimeOk = true;
+            if (S.mode === 'supabase' && S.sync === 'reconnecting') { S.sync = 'supabase'; updateSyncPills(); }
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            S.realtimeOk = false;
+          }
+        });
+      S.supaChannel = ch;
+    } catch (_) {}
+  }
+  function stopRealtime() {
+    if (S.supaChannel && S.supa) { try { S.supa.removeChannel(S.supaChannel); } catch (_) {} }
+    S.supaChannel = null;
+    S.realtimeOk = false;
+    if (S.realtimeTimer) { clearTimeout(S.realtimeTimer); S.realtimeTimer = null; }
+  }
+  function scheduleRealtimeRefresh() {
+    if (S.realtimeTimer) return;
+    S.realtimeTimer = setTimeout(function () { S.realtimeTimer = null; refreshState(false); }, 120);
+  }
+
+  // ====== 데이터 계층 (supabase ↔ local) ======
+  async function refreshState(full) {
+    if (S.mode === 'supabase') {
+      if (!S.supa) return false;
+      try {
+        var view = await fetchSupaView(S.supa);
+        if (S.sync !== 'supabase') { S.sync = 'supabase'; updateSyncPills(); }
+        var sig = JSON.stringify(view);
+        if (sig === S.lastSig) return true;
+        S.lastSig = sig;
+        applyState(view);
+        return true;
+      } catch (_) {
+        if (S.sync !== 'reconnecting') { S.sync = 'reconnecting'; updateSyncPills(); }
+        return false;
+      }
+    }
+    try {
+      var lv = localViewState();
+      if (S.sync !== 'local') { S.sync = 'local'; updateSyncPills(); }
+      if (lv.rev !== S.lastRev) applyState(lv);
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
-  async function refreshState(full) {
-    try {
-      if (S.mode === 'cloud') {
-        var url = apiUrl('api/state') + (!full && S.lastRev >= 0 ? '?since=' + S.lastRev : '');
-        var res = await fetch(url, { cache: 'no-store', headers: { Accept: 'application/json' } });
-        if (!res.ok) throw new Error('state ' + res.status);
-        var data = await res.json();
-        if (data && data.unchanged) {
-          if (S.sync !== 'cloud') { S.sync = 'cloud'; render(); }
-          return true;
-        }
-        S.sync = 'cloud';
-        applyState(data);
-        return true;
-      } else {
-        var view = localViewState();
-        S.sync = 'local';
-        if (view.rev !== S.lastRev) applyState(view);
-        return true;
-      }
-    } catch (_) {
-      if (S.mode === 'cloud' && S.sync !== 'reconnecting') {
-        S.sync = 'reconnecting';
-        updateSyncPills();
-      }
-      return false;
-    }
+  async function createOrder(payload) {
+    if (S.mode === 'supabase') return supaCreateOrder(payload);
+    return localCreateOrder(payload);
+  }
+  async function patchOrderStatus(id, status) {
+    if (S.mode === 'supabase') return supaPatchOrder(id, status);
+    return localPatchOrder(id, status);
+  }
+  async function resetOrders() {
+    if (S.mode === 'supabase') return supaResetOrders();
+    return localReset();
+  }
+  async function putMenu(items) {
+    if (S.mode === 'supabase') return supaPutMenu(items);
+    return localPutMenu(items);
+  }
+  async function putSettings(body) {
+    if (S.mode === 'supabase') return supaPutSettings(body);
+    return localPutSettings(body);
   }
 
   function normalizeState(d) {
@@ -667,21 +1054,15 @@
       rev: Number(d.rev) || 0,
       day: d.day || todayKst(),
       boothName: d.boothName || DEFAULT_BOOTH,
+      adminPinHash: d.adminPinHash || DEFAULT_PIN_HASH,
       menu: (d.menu || [])
         .map(function (m) {
-          return {
-            id: m.id, name: m.name, category: m.category || 'drink', icon: m.icon || 'cup', temp: m.temp || null,
-            price: Number(m.price) || 0, soldOut: !!m.soldOut,
-            stock: m.stock === null || m.stock === undefined ? null : Number(m.stock), sort: Number(m.sort) || 0,
-          };
+          var nm = mapMenuRow(m);
+          nm.icon = safeIcon({ id: nm.id, icon: m.icon, category: nm.category });
+          return nm;
         })
         .sort(function (a, b) { return a.sort - b.sort; }),
-      orders: (d.orders || []).map(function (o) {
-        return Object.assign({}, o, {
-          orderNo: Number(o.orderNo), totalQty: Number(o.totalQty),
-          items: Array.isArray(o.items) ? o.items : [], memo: o.memo || '',
-        });
-      }),
+      orders: (d.orders || []).map(function (o) { return mapOrderRow(o); }),
     };
   }
 
@@ -695,15 +1076,27 @@
     S.state.menu.forEach(function (m) { ids[m.id] = true; });
     Object.keys(S.cart.items).forEach(function (id) { if (!ids[id]) delete S.cart.items[id]; });
 
+    // PIN 이 다른 태블릿에서 바뀌면 기존 세션 잠금
+    var pinHash = S.state.adminPinHash || DEFAULT_PIN_HASH;
+    if (S.adminPin && S.adminPin !== pinHash) {
+      S.adminPin = '';
+      try { sessionStorage.removeItem(ADMIN_PIN_KEY); } catch (_) {}
+    }
+    if (S.boardPin && S.boardPin !== pinHash && !S.adminPin) {
+      S.boardPin = '';
+      try { sessionStorage.removeItem(BOARD_PIN_KEY); } catch (_) {}
+    }
+
     if (prev) {
       var prevIds = {};
       prev.orders.forEach(function (o) { prevIds[o.id] = true; });
-      var prevDone = {};
-      prev.orders.forEach(function (o) { if (o.status === 'done') prevDone[o.id] = true; });
+      var prevCalled = {};
+      prev.orders.forEach(function (o) { if (o.status === 'done' || o.status === 'picked_up') prevCalled[o.id] = true; });
 
       var newOrders = S.state.orders.filter(function (o) { return !prevIds[o.id] && o.status === 'new'; });
-      var newlyDone = S.state.orders.filter(function (o) { return o.status === 'done' && !prevDone[o.id]; });
+      var newlyDone = S.state.orders.filter(function (o) { return o.status === 'done' && !prevCalled[o.id]; });
 
+      // 관리자: 새 주문 도착 → 띵동!
       if (newOrders.length && S.page === 'admin') {
         newOrders.forEach(function (o) {
           S.pulseIds[o.id] = true;
@@ -711,9 +1104,10 @@
         });
         playChime('new');
       }
+      // 호출(완료) → 띵동! (관리자 · 호출 현황판 · 손님 완료 화면)
       if (newlyDone.length) {
         if (S.page === 'admin' || S.page === 'board') playChime('done');
-        if (S.page === 'sub' && S.subView === 'complete' && newlyDone.some(function (o) { return o.id === S.activeOrderId; })) {
+        if (S.page === 'sub' && S.subView === 'complete' && newlyDone.some(function (o) { return String(o.id) === String(S.activeOrderId); })) {
           playChime('done');
         }
       }
@@ -731,12 +1125,11 @@
     var active = todayOrders.filter(function (o) { return o.status !== 'cancelled'; });
     var byStatus = { new: 0, making: 0, done: 0, picked_up: 0, cancelled: 0 };
     todayOrders.forEach(function (o) { if (byStatus[o.status] !== undefined) byStatus[o.status]++; });
-    var dineIn = active.filter(function (o) { return o.type === 'dine_in'; }).length;
-    var takeout = active.filter(function (o) { return o.type === 'takeout'; }).length;
-    var totalQty = 0;
+    var totalQty = 0, totalGuests = 0;
     var itemMap = {};
     active.forEach(function (o) {
       totalQty += o.totalQty;
+      totalGuests += clampParty(o.partySize);
       o.items.forEach(function (it) {
         if (!itemMap[it.id]) itemMap[it.id] = { id: it.id, name: it.name, qty: 0 };
         itemMap[it.id].qty += it.qty;
@@ -745,10 +1138,10 @@
     var perItem = Object.keys(itemMap).map(function (k) { return itemMap[k]; }).sort(function (a, b) {
       return b.qty - a.qty || a.name.localeCompare(b.name, 'ko');
     });
-    return { todayOrders: todayOrders, activeCount: active.length, dineIn: dineIn, takeout: takeout, totalQty: totalQty, perItem: perItem, byStatus: byStatus };
+    return { todayOrders: todayOrders, activeCount: active.length, totalQty: totalQty, totalGuests: totalGuests, perItem: perItem, byStatus: byStatus };
   }
 
-  // ====== 사운드 (Web Audio API) ======
+  // ====== 사운드 (Web Audio API) — “띵동!” 2음 벨 ======
   var audioCtx = null;
   function getAudio() {
     if (audioCtx) {
@@ -759,44 +1152,46 @@
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
       audioCtx = new AC();
+      if (audioCtx.state === 'suspended') { try { audioCtx.resume().catch(function () {}); } catch (_) {} }
     } catch (_) { return null; }
     return audioCtx;
   }
-  function tone(ctx, freq, delay, dur, type, peak) {
+  function bellPartial(ctx, freq, delay, dur, type, peak) {
     var t0 = ctx.currentTime + delay;
     var osc = ctx.createOscillator();
     var gain = ctx.createGain();
     osc.type = type || 'sine';
     osc.frequency.setValueAtTime(freq, t0);
     gain.gain.setValueAtTime(0.0001, t0);
-    gain.gain.exponentialRampToValueAtTime(peak || 0.14, t0 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(peak || 0.18, t0 + 0.014);
     gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(t0);
-    osc.stop(t0 + dur + 0.04);
+    osc.stop(t0 + dur + 0.05);
   }
   function playChime(kind) {
     if (!S.soundOn) return;
+    S.chimeCount = (S.chimeCount || 0) + 1;
+    S.lastChimeAt = Date.now();
     var ctx = getAudio();
     if (!ctx) return;
     try {
-      if (kind === 'new') {
-        tone(ctx, 659.25, 0, 0.22, 'sine', 0.12);
-        tone(ctx, 880.0, 0.13, 0.22, 'sine', 0.12);
-        tone(ctx, 1046.5, 0.26, 0.42, 'sine', 0.14);
-      } else if (kind === 'done') {
-        tone(ctx, 987.77, 0, 0.3, 'triangle', 0.12);
-        tone(ctx, 1318.51, 0.18, 0.5, 'triangle', 0.12);
-        tone(ctx, 1318.51, 0.62, 0.5, 'triangle', 0.1);
-      }
+      // “띵!” — 높은 따뜻한 벨 (E5 659Hz + 옥타브/배음)
+      bellPartial(ctx, 659.25, 0, 0.55, 'sine', 0.2);
+      bellPartial(ctx, 1318.51, 0, 0.34, 'sine', 0.055);
+      bellPartial(ctx, 1977.76, 0, 0.2, 'triangle', 0.022);
+      // “동!” — 0.18초 뒤 낮은 따뜻한 벨 (C5 523Hz)
+      bellPartial(ctx, 523.25, 0.18, 1.0, 'sine', 0.22);
+      bellPartial(ctx, 1046.5, 0.18, 0.55, 'sine', 0.065);
+      bellPartial(ctx, 1569.76, 0.18, 0.3, 'triangle', 0.028);
     } catch (_) {}
   }
 
   // ====== 완료 화면 타이머 ======
   function syncCompleteScreen() {
     if (S.page !== 'sub' || S.subView !== 'complete') return;
-    var order = S.state.orders.find(function (o) { return o.id === S.activeOrderId; });
+    var order = S.state && S.state.orders.find(function (o) { return String(o.id) === String(S.activeOrderId); });
     var terminal = !order || ['done', 'picked_up', 'cancelled'].indexOf(order.status) !== -1;
     if (terminal) {
       if (!S.completeDeadline) S.completeDeadline = Date.now() + AUTO_RESET_SEC * 1000;
@@ -832,21 +1227,28 @@
   }
 
   // ====== 동기화 배지 ======
+  function syncInfo() {
+    if (S.sync === 'supabase') {
+      return { cls: 'cloud', short: 'Supabase 실시간 연동', title: 'Supabase와 실시간으로 동기화 중입니다' };
+    }
+    if (S.sync === 'reconnecting') {
+      return { cls: 'reconnecting', short: '재연결 중…', title: 'Supabase에 다시 연결하는 중입니다' };
+    }
+    return { cls: 'local', short: '로컬 모드 · Supabase 미연결', title: '이 태블릿에만 저장됩니다 · Supabase를 연결하면 두 태블릿이 실시간 연동됩니다' };
+  }
   function syncPill(onLight) {
-    var cls = S.sync === 'cloud' ? 'cloud' : S.sync === 'reconnecting' ? 'reconnecting' : 'local';
-    var short = S.sync === 'cloud' ? 'D1 실시간 동기화' : S.sync === 'reconnecting' ? '재연결 중…' : '로컬 테스트 모드';
-    var title = S.sync === 'cloud' ? 'Cloudflare D1과 실시간 동기화 중' : S.sync === 'reconnecting' ? '서버에 다시 연결하는 중입니다' : '이 태블릿의 localStorage에만 저장됩니다';
-    return '<span class="sync-pill ' + cls + (onLight ? ' on-light' : '') + '" data-sync-pill title="' + esc(title) + '"><span class="dot"></span><span data-sync-label>' + esc(short) + '</span></span>';
+    var info = syncInfo();
+    return '<span class="sync-pill ' + info.cls + (onLight ? ' on-light' : '') + '" data-sync-pill title="' + esc(info.title) + '"><span class="dot"></span><span data-sync-label>' + esc(info.short) + '</span></span>';
   }
   function updateSyncPills() {
-    var cls = S.sync === 'cloud' ? 'cloud' : S.sync === 'reconnecting' ? 'reconnecting' : 'local';
-    var short = S.sync === 'cloud' ? 'D1 실시간 동기화' : S.sync === 'reconnecting' ? '재연결 중…' : '로컬 테스트 모드';
+    var info = syncInfo();
     var pills = document.querySelectorAll('[data-sync-pill]');
     for (var i = 0; i < pills.length; i++) {
       pills[i].classList.remove('cloud', 'local', 'reconnecting');
-      pills[i].classList.add(cls);
+      pills[i].classList.add(info.cls);
+      pills[i].setAttribute('title', info.title);
       var lbl = pills[i].querySelector('[data-sync-label]');
-      if (lbl) lbl.textContent = short;
+      if (lbl) lbl.textContent = info.short;
     }
   }
 
@@ -858,23 +1260,18 @@
       '  <header class="welcome-top">' +
       '    <div class="brand"><span class="brand-mark">' + UI.logo + '</span><span class="brand-name">' + esc(st.boothName) + '</span></div>' +
       '    <div class="welcome-top-right">' + syncPill(false) +
-      '      <button class="admin-gear" data-action="go-admin" aria-label="관리자 모드" title="관리자 모드 (스태프 PIN)">' + UI.gear + '</button>' +
+      '      <button class="admin-gear" data-action="go-admin" aria-label="관리자" title="관리자">' + UI.gear + '</button>' +
       '    </div>' +
       '  </header>' +
       '  <main class="welcome-main">' +
       '    <div class="welcome-eyebrow">FESTIVAL BOOTH · FREE</div>' +
       '    <h1 class="welcome-title">' + esc(st.boothName) + ' <span>키오스크</span></h1>' +
-      '    <p class="welcome-sub">먹고 갈지, 포장할지만 골라 주세요.<br>주문번호를 받아 <b>카운터에서 불러드려요</b> · 모든 메뉴 <b>무료</b></p>' +
+      '    <p class="welcome-sub">주문번호를 받아 <b>카운터에서 불러드려요</b> · 모든 메뉴 <b>무료</b></p>' +
       '    <div class="welcome-divider"></div>' +
-      '    <div class="cta-grid">' +
-      '      <button class="cta-card cta-dine" data-action="choose-type" data-type="dine_in">' +
+      '    <div class="cta-single">' +
+      '      <button class="cta-card cta-primary cta-dine" data-action="start-order">' +
       '        <span class="cta-icon">' + UI.dine + '</span>' +
-      '        <span class="cta-text"><span class="cta-en">DINE-IN</span><span class="cta-title">먹고가기</span><span class="cta-desc">부스에서 바로 먹을게요</span></span>' +
-      '        <span class="cta-arrow">' + UI.arrowRight + '</span>' +
-      '      </button>' +
-      '      <button class="cta-card cta-takeout" data-action="choose-type" data-type="takeout">' +
-      '        <span class="cta-icon">' + UI.takeout + '</span>' +
-      '        <span class="cta-text"><span class="cta-en">TAKE-OUT</span><span class="cta-title">포장하기</span><span class="cta-desc">포장해서 가져갈게요</span></span>' +
+      '        <span class="cta-text"><span class="cta-en">DINE-IN · ORDER START</span><span class="cta-title">먹고가기</span><span class="cta-desc">주문 시작하기</span></span>' +
       '        <span class="cta-arrow">' + UI.arrowRight + '</span>' +
       '      </button>' +
       '    </div>' +
@@ -884,17 +1281,56 @@
     );
   }
 
+  function viewPartySize() {
+    var st = S.state;
+    var n = clampParty(S.cart.partySize);
+    var editing = S.partyFrom === 'order';
+    var opts = PARTY_PRESETS.map(function (p) {
+      return (
+        '<button class="party-opt' + (n === p ? ' active' : '') + '" data-action="set-party" data-party="' + p + '" aria-pressed="' + (n === p ? 'true' : 'false') + '">' +
+        '  <span class="party-num">' + p + '</span><span class="party-unit">명</span>' +
+        '</button>'
+      );
+    }).join('');
+    return (
+      '<div class="view-party" data-view="party">' +
+      '  <header class="welcome-top">' +
+      '    <div class="brand"><span class="brand-mark">' + UI.logo + '</span><span class="brand-name">' + esc(st.boothName) + '</span></div>' +
+      '    <div class="welcome-top-right">' + syncPill(false) + '</div>' +
+      '  </header>' +
+      '  <main class="party-main">' +
+      '    <div class="welcome-eyebrow">DINE-IN · PARTY SIZE</div>' +
+      '    <h1 class="party-title">몇 분이서 오셨나요?</h1>' +
+      '    <p class="party-sub">인원수에 맞춰 <b>컵과 자리</b>를 준비해 드려요 · 모든 메뉴 <b>무료</b></p>' +
+      '    <div class="party-grid" role="group" aria-label="인원수 선택">' + opts + '</div>' +
+      '    <div class="party-stepper">' +
+      '      <button class="party-step-btn" data-action="party-dec" aria-label="한 명 줄이기"' + (n <= 1 ? ' disabled' : '') + '>' + UI.minus + '</button>' +
+      '      <div class="party-value" data-party-value><b>' + n + '</b><span>명</span></div>' +
+      '      <button class="party-step-btn" data-action="party-inc" aria-label="한 명 늘리기"' + (n >= MAX_PARTY ? ' disabled' : '') + '>' + UI.plus + '</button>' +
+      '      <span class="party-step-hint">7명 이상은 − / + 로 조절 · 최대 ' + MAX_PARTY + '명</span>' +
+      '    </div>' +
+      '    <button class="party-confirm" data-action="confirm-party"><span data-party-confirm-label>' + n + '명으로 ' + (editing ? '주문 계속하기' : '주문 시작하기') + '</span>' + UI.arrowRight + '</button>' +
+      '    <button class="party-back" data-action="party-back">' + UI.back + (editing ? '주문 화면으로 돌아가기' : '처음으로 돌아가기') + '</button>' +
+      '  </main>' +
+      '</div>'
+    );
+  }
+
   function menuCard(m) {
     var qty = S.cart.items[m.id] || 0;
     var out = isUnavailable(m);
     var hot = m.temp === 'HOT';
+    var img = menuImageSrc(m);
     var stockTag = '';
     if (m.stock !== null && !out) {
       stockTag = '<span class="menu-stock' + (m.stock <= 3 ? ' low' : '') + '">남은 ' + m.stock + '개</span>';
     }
+    var art = img
+      ? '<img class="menu-photo" src="' + esc(img) + '" alt="' + esc(m.name) + '" loading="lazy" decoding="async">'
+      : iconSvg(m.icon);
     return (
       '<button class="menu-card' + (qty > 0 ? ' in-cart' : '') + (out ? ' soldout' : '') + '" data-action="add-item" data-id="' + esc(m.id) + '"' + (out ? ' aria-disabled="true"' : '') + '>' +
-      '  <div class="menu-art art-' + esc(safeIcon(m)) + '">' + iconSvg(m.icon) + '</div>' +
+      '  <div class="menu-art art-' + esc(safeIcon(m)) + (img ? ' has-photo' : '') + '">' + art + '</div>' +
       '  <div class="menu-info">' +
       '    <div class="menu-row"><span class="menu-name">' + esc(m.name) + '</span><span class="badge badge-free">무료<i>FREE</i></span></div>' +
       '    <div class="menu-meta">' + (m.temp ? '<span class="badge badge-temp' + (hot ? ' hot' : '') + '">' + esc(m.temp) + '</span>' : '') + stockTag + '</div>' +
@@ -907,6 +1343,7 @@
 
   function cartPanel() {
     var st = S.state;
+    var party = clampParty(S.cart.partySize);
     var menuById = {};
     st.menu.forEach(function (m) { menuById[m.id] = m; });
     var entries = Object.keys(S.cart.items)
@@ -936,11 +1373,9 @@
       );
     }).join('');
 
-    var typeLabel = TYPE_LABEL[S.cart.type] || TYPE_LABEL.dine_in;
-    var typeDesc = S.cart.type === 'takeout' ? '포장해서 가져가요' : '부스에서 먹고 가요';
     var listHtml = entries.length
       ? rows
-      : '<div class="cart-empty"><span class="ico">' + UI.takeout + '</span><span>왼쪽 메뉴를 눌러<br>주문 내역을 담아 주세요</span></div>';
+      : '<div class="cart-empty"><span class="ico">' + UI.dine + '</span><span>왼쪽 메뉴를 눌러<br>주문 내역을 담아 주세요</span></div>';
 
     return (
       '<aside class="cart-panel">' +
@@ -948,11 +1383,17 @@
       '    <div class="cart-title">주문 내역<span class="cart-en">ORDER</span> <span class="cart-count-pill" data-cart-count>' + totalQty + '</span></div>' +
       '    <button class="cart-clear" data-action="clear-cart"' + (entries.length ? '' : ' disabled') + '>비우기</button>' +
       '  </div>' +
-      '  <div class="cart-type-line"><span class="badge badge-type type-' + S.cart.type + '">' + typeLabel + '</span><span>' + typeDesc + '</span></div>' +
+      '  <div class="cart-type-line"><span class="badge badge-type type-dine_in" data-cart-party>먹고가기 · ' + party + '명</span><button class="cart-party-edit" data-action="edit-party">인원 변경</button></div>' +
       '  <div class="cart-list" data-scroll="cart">' + listHtml + '</div>' +
-      '  <div class="cart-note">' + UI.user + '<input type="text" data-input="cart-memo" data-focus-key="cart-memo" maxlength="30" placeholder="닉네임 · 메모 (선택)  예: 민수 2반" value="' + esc(S.cart.memo) + '" autocomplete="off"></div>' +
+      (totalQty > 0
+        ? '<div class="cart-name-block' + (S.nameError ? ' invalid' : '') + '" data-name-block>' +
+          '  <div class="cart-name-head"><label class="cart-name-label" for="cart-name-input">주문자 이름 <em>*</em></label><span class="cart-name-help">필수 입력 · 번호와 함께 불러드려요</span></div>' +
+          '  <input class="cart-name-input" id="cart-name-input" type="text" data-input="cart-name" data-focus-key="cart-name" maxlength="20" placeholder="이름을 입력해 주세요" value="' + esc(S.cart.customerName) + '" autocomplete="off" autocapitalize="words" enterkeyhint="done" aria-required="true" aria-invalid="' + (S.nameError ? 'true' : 'false') + '">' +
+          '  <div class="cart-name-error" data-name-error role="alert">' + UI.alert + '<span>이름을 입력해 주세요!</span></div>' +
+          '</div>'
+        : '') +
       '  <div class="cart-summary"><span class="lbl">총 수량</span><span class="cart-total-qty" data-cart-total>' + totalQty + '<small>개</small></span></div>' +
-      '  <button class="cart-submit" data-action="open-confirm"' + (!entries.length || hasBlocked ? ' disabled' : '') + '>주문 접수하기 ' + UI.arrowRight + '</button>' +
+      '  <button class="cart-submit" data-action="submit-order"' + (!entries.length || hasBlocked || S.busy ? ' disabled' : '') + '><span class="cart-submit-label">' + (S.busy ? '접수 중…' : '주문 접수하기') + '</span>' + UI.arrowRight + '</button>' +
       '  <div class="cart-hint">' + (hasBlocked ? '품절·재고 부족 메뉴를 빼야 접수할 수 있어요' : '무료 배부 · 접수 후 주문번호가 발급됩니다') + '</div>' +
       '</aside>'
     );
@@ -961,6 +1402,7 @@
   function viewOrder() {
     var st = S.state;
     var menu = st.menu;
+    var party = clampParty(S.cart.partySize);
     var cats = [
       { id: 'all', label: '전체', count: menu.length },
       { id: 'drink', label: '음료', count: menu.filter(function (m) { return m.category === 'drink'; }).length },
@@ -977,10 +1419,9 @@
       '    <header class="order-head">' +
       '      <button class="back-btn" data-action="go-welcome" aria-label="처음으로">' + UI.back + '</button>' +
       '      <div class="order-booth">' + esc(st.boothName) + '</div>' +
-      '      <div class="type-switch">' +
-      '        <button class="' + (S.cart.type === 'dine_in' ? 'active' : '') + '" data-action="set-type" data-type="dine_in">' + UI.dine + '먹고가기</button>' +
-      '        <button class="' + (S.cart.type === 'takeout' ? 'active' : '') + '" data-action="set-type" data-type="takeout">' + UI.takeout + '포장하기</button>' +
-      '      </div>' +
+      '      <button class="party-chip" data-action="edit-party" title="인원수 변경" aria-label="먹고가기 ' + party + '명 · 인원수 변경">' +
+      UI.user + '<span class="party-chip-dine">먹고가기</span><span class="party-chip-sep">·</span><b data-order-party>' + party + '명</b><span class="party-chip-edit">변경</span>' + UI.edit +
+      '      </button>' +
       '      <div class="order-head-spacer"></div>' +
       syncPill(true) +
       '    </header>' +
@@ -998,7 +1439,7 @@
 
   function completeStatusInfo(status) {
     if (status === 'making') return { cls: 'making', label: '제조중 · 맛있게 준비하고 있어요', msg: '무료 배부 · <b>카운터에서 주문번호를 불러드립니다</b>' };
-    if (status === 'done') return { cls: 'done', label: '완료! 카운터로 오세요', msg: '무료 배부 · <b>주문번호를 확인하고 카운터로 와 주세요</b>' };
+    if (status === 'done') return { cls: 'done', label: '완료! 카운터로 오세요', msg: '무료 배부 · <b>주문번호와 이름을 확인하고 카운터로 와 주세요</b>' };
     if (status === 'picked_up') return { cls: 'picked', label: '수령 완료 · 맛있게 드세요!', msg: '무료 배부 · <b>주문이 완료되었습니다</b>' };
     if (status === 'cancelled') return { cls: 'cancelled', label: '주문 취소 · 카운터에 문의해 주세요', msg: '무료 배부 · <b>주문이 취소되었습니다</b>' };
     if (status === 'missing') return { cls: 'cancelled', label: '주문을 찾을 수 없습니다', msg: '카운터에 문의해 주세요' };
@@ -1017,19 +1458,23 @@
 
   function viewComplete() {
     var st = S.state;
-    var order = st.orders.find(function (o) { return o.id === S.activeOrderId; });
+    var order = st.orders.find(function (o) { return String(o.id) === String(S.activeOrderId); });
     var status = order ? order.status : 'missing';
     var info = completeStatusInfo(status);
     var noHtml = order ? '<span class="hash">#</span>' + pad3(order.orderNo) : '#---';
+    var party = order ? clampParty(order.partySize) : 1;
+    var name = order ? cleanName(order.customerName) : '';
     var chips = '';
     if (order) {
       chips += order.items.map(function (it) {
         return '<span class="complete-chip">' + esc(it.name) + ' <b>×' + it.qty + '</b></span>';
       }).join('');
       chips += '<span class="complete-chip total">총 <b>' + order.totalQty + '개</b></span>';
-      if (order.memo) chips += '<span class="complete-chip memo">메모 · ' + esc(order.memo) + '</span>';
     }
-    var typeBadge = order ? '<span class="badge badge-type type-' + order.type + '">' + (TYPE_LABEL[order.type] || '') + '</span>' : '';
+    var meta = order
+      ? '<div class="complete-meta" data-complete-meta>' + (name ? '<b>' + esc(name) + '</b><i>·</i>' : '') + '<span>먹고가기</span><i>·</i><b>' + party + '명</b></div>'
+      : '';
+    var typeBadge = order ? '<span class="badge badge-type type-dine_in" data-complete-party>먹고가기 · ' + party + '명</span>' : '';
 
     return (
       '<div class="view-complete">' +
@@ -1041,6 +1486,7 @@
       '    <div class="complete-label">주문번호</div>' +
       '    <div class="complete-number" data-order-no>' + noHtml + '</div>' +
       '    <div class="complete-status st-' + info.cls + '" data-order-status><span class="dot"></span>' + info.label + '</div>' +
+      meta +
       '    <div class="complete-msg">' + info.msg + '</div>' +
       '    <div class="complete-items">' + chips + '</div>' +
       '  </main>' +
@@ -1076,7 +1522,6 @@
       '    <div class="pin-display" data-pin-display aria-label="입력한 PIN 자리수">' + dots + '</div>' +
       '    <div class="pin-error" data-pin-error>' + esc(S.pin.error) + '</div>' +
       '    <div class="pin-pad">' + keys + '</div>' +
-      '    <div class="pin-hint">초기 PIN은 <b>1234</b> · 관리자 통계·설정 탭에서 변경할 수 있어요</div>' +
       '    <button class="pin-back" data-action="pin-back">주문 화면으로 돌아가기</button>' +
       '  </div>' +
       '</div>'
@@ -1097,11 +1542,12 @@
   function kcard(o) {
     var min = Math.floor(Math.max(0, Date.now() - new Date(o.createdAt).getTime()) / 60000);
     var cls = min >= 6 ? 'late' : min >= 3 ? 'warn' : '';
+    var party = clampParty(o.partySize);
+    var name = cleanName(o.customerName);
     var items = o.items.map(function (it) {
       return '<div class="kcard-item"><span>' + esc(it.name) + '</span><b>×' + it.qty + '</b></div>';
     }).join('');
-    var memo = o.memo ? '<div class="kcard-memo">' + UI.user + '<span>' + esc(o.memo) + '</span></div>' : '';
-    var typeBadge = '<span class="badge badge-type type-' + o.type + '">' + (TYPE_LABEL[o.type] || '') + '</span>';
+    var nameHtml = name ? '<div class="kcard-name" data-kcard-name>' + UI.user + '<span>' + esc(name) + '</span></div>' : '';
     var actions = '';
     if (o.status === 'new') {
       actions =
@@ -1121,8 +1567,8 @@
     var oldDay = o.day !== S.state.day ? ' · ' + esc(o.day.slice(5)) + ' 주문' : '';
     return (
       '<article class="kcard no-' + o.status + (S.pulseIds[o.id] ? ' pulse' : '') + '" data-order-id="' + esc(o.id) + '">' +
-      '  <div class="kcard-top"><span class="kcard-no">#' + pad3(o.orderNo) + '</span>' + typeBadge + '<span class="kcard-elapsed ' + cls + '" data-elapsed="' + esc(o.createdAt) + '">' + elapsedText(o.createdAt) + '</span></div>' +
-      memo +
+      '  <div class="kcard-top"><span class="kcard-no">#' + pad3(o.orderNo) + '</span><span class="kcard-party" data-kcard-party>' + party + '명</span><span class="kcard-elapsed ' + cls + '" data-elapsed="' + esc(o.createdAt) + '">' + elapsedText(o.createdAt) + '</span></div>' +
+      nameHtml +
       '  <div class="kcard-items">' + items + '</div>' +
       '  <div class="kcard-qty">총 ' + o.totalQty + '개' + oldDay + '</div>' +
       '  <div class="kcard-actions">' + actions + '</div>' +
@@ -1172,6 +1618,7 @@
     return JSON.stringify({
       n: String(m.name || '').trim(), c: m.category, i: safeIcon(m), t: m.temp || null,
       s: m.soldOut ? 1 : 0, k: m.stock === '' || m.stock === null || m.stock === undefined ? null : Number(m.stock),
+      u: m.imageUrl || '',
     });
   }
   function draftDiffCount() {
@@ -1206,9 +1653,10 @@
     var key = m._key;
     var icon = safeIcon(m);
     var sold = isUnavailable(m);
+    var img = menuImageSrc(m);
     return (
       '<div class="ma-row' + (sold ? ' sold' : '') + '" data-menu-row="' + esc(key) + '">' +
-      '  <div class="ma-art art-' + icon + '">' + iconSvg(m.icon) + '</div>' +
+      '  <div class="ma-art art-' + icon + '">' + (img ? '<img class="ma-photo" src="' + esc(img) + '" alt="">' : iconSvg(m.icon)) + '</div>' +
       '  <input class="input name" data-input="menu-name" data-key="' + esc(key) + '" data-focus-key="menu-name:' + esc(key) + '" maxlength="24" value="' + esc(m.name) + '" autocomplete="off" aria-label="메뉴 이름">' +
       '  <select class="select" data-input="menu-category" data-key="' + esc(key) + '" aria-label="카테고리">' +
       '    <option value="drink"' + (m.category === 'drink' ? ' selected' : '') + '>음료</option>' +
@@ -1264,8 +1712,7 @@
   function adminStatsTab(stats) {
     var st = S.state;
     var total = stats.activeCount;
-    var dinePct = total ? Math.round((stats.dineIn / total) * 100) : 0;
-    var takePct = total ? 100 - dinePct : 0;
+    var avgParty = total ? (Math.round((stats.totalGuests / total) * 10) / 10) : 0;
     var maxItem = 1;
     stats.perItem.forEach(function (it) { if (it.qty > maxItem) maxItem = it.qty; });
     var bars = stats.perItem.length
@@ -1281,14 +1728,21 @@
         }).join('')
       : '<div class="empty-note">오늘 주문이 들어오면<br>메뉴별 주문 수량이 여기에 표시됩니다</div>';
 
+    var cfg = activeCfg();
+    var curUrl = S.supaUrlInput !== null ? S.supaUrlInput : cfg.url;
+    var curKey = S.supaKeyInput !== null ? S.supaKeyInput : cfg.key;
+    var supaOn = S.mode === 'supabase';
+    var supaStatus = supaOn ? (S.sync === 'reconnecting' ? '재연결 중…' : '연결됨 · Supabase 실시간 연동') : '로컬 모드 · Supabase 미연결';
+    var srcLabel = cfg.source === 'saved' ? '이 브라우저에 저장된 설정' : cfg.source === 'baked' ? 'config.js 기본 설정' : (readSavedCfg() && readSavedCfg().disabled ? '연결 해제됨' : '설정 없음');
+
     return (
       '<div class="stats-grid">' +
       '  <section class="scard">' +
       '    <div class="scard-title">' + UI.chart + '오늘 현황 <span class="sub">' + esc(st.day) + ' (KST)</span></div>' +
       '    <div class="scard-body">' +
-      '      <div class="stat-big"><span class="num">' + total + '</span><span class="unit">건</span><span class="cap">오늘 총 주문 · 취소 제외</span></div>' +
-      '      <div class="split-bar"><i class="dine" style="width:' + dinePct + '%"></i><i class="takeout" style="width:' + takePct + '%"></i></div>' +
-      '      <div class="split-legend"><span><i class="dine"></i>먹고가기 <b>' + stats.dineIn + '</b></span><span><i class="takeout"></i>포장하기 <b>' + stats.takeout + '</b></span></div>' +
+      '      <div class="stat-big"><span class="num">' + total + '</span><span class="unit">건</span><span class="cap">오늘 총 주문 · 취소 제외 · 먹고가기</span></div>' +
+      '      <div class="split-bar"><i class="dine" style="width:100%"></i></div>' +
+      '      <div class="split-legend"><span><i class="dine"></i>먹고가기 <b>' + total + '</b></span><span class="party-legend">주문 1건 평균 <b>' + avgParty + '명</b></span></div>' +
       '      <div class="status-chips">' +
       '        <span class="status-chip c-new">대기 <b>' + stats.byStatus.new + '</b></span>' +
       '        <span class="status-chip c-making">제조중 <b>' + stats.byStatus.making + '</b></span>' +
@@ -1297,25 +1751,33 @@
       '        <span class="status-chip c-cancelled">취소 <b>' + stats.byStatus.cancelled + '</b></span>' +
       '      </div>' +
       '      <div class="stat-line"><span>총 배부 수량</span><b>' + stats.totalQty + '개</b></div>' +
+      '      <div class="stat-line"><span>총 방문 인원 (주문 기준)</span><b>' + stats.totalGuests + '명</b></div>' +
       '    </div>' +
       '  </section>' +
       '  <section class="scard">' +
       '    <div class="scard-title">' + UI.bar + '메뉴별 주문 수량 <span class="sub">오늘 · 취소 제외</span></div>' +
       '    <div class="scard-body">' + bars + '</div>' +
       '  </section>' +
-      '  <section class="scard">' +
-      '    <div class="scard-title">' + UI.download + '주문 데이터 CSV</div>' +
+      '  <section class="scard supa-card">' +
+      '    <div class="scard-title">' + UI.cloud + 'Supabase 실시간 연동 <span class="sub">두 태블릿 주문·호출 동기화</span></div>' +
       '    <div class="scard-body">' +
-      '      <p class="csv-desc">오늘 주문 전체를 <b>UTF-8(BOM) CSV</b>로 내려받습니다.<br><b>주문번호 · 시각 · 유형 · 메뉴 · 총수량 · 상태 · 메모</b><br>Excel에서 바로 열어도 한글이 깨지지 않아요.</p>' +
-      '      <div class="csv-meta"><span>오늘 주문</span><b>' + stats.todayOrders.length + '행</b></div>' +
-      '      <div class="csv-meta"><span>파일 이름</span><b>festival-kiosk-orders-' + esc(st.day) + '.csv</b></div>' +
-      '      <button class="btn btn-charcoal csv-btn" data-action="export-csv"' + (stats.todayOrders.length ? '' : ' disabled') + '>' + UI.download + '오늘 주문 CSV 다운로드</button>' +
+      '      <div class="supa-status ' + (supaOn ? 'on' : 'off') + '"><span class="dot"></span><b>' + esc(supaStatus) + '</b><span class="supa-src">' + esc(srcLabel) + '</span></div>' +
+      '      <p class="scard-desc">서브 태블릿과 메인 태블릿이 <b>같은 Supabase 프로젝트</b>에 연결되면 주문·메뉴·품절·호출이 실시간으로 동기화됩니다. 먼저 <code>supabase/schema.sql</code>을 Supabase SQL Editor에서 실행하세요.</p>' +
+      '      <div class="field-label">Project URL</div>' +
+      '      <input class="input" data-input="supa-url" data-focus-key="supa-url" maxlength="200" placeholder="https://xxxxx.supabase.co" value="' + esc(curUrl) + '" autocomplete="off" spellcheck="false" aria-label="Supabase Project URL">' +
+      '      <div class="field-label">Anon / Publishable Key</div>' +
+      '      <input class="input" data-input="supa-key" data-focus-key="supa-key" maxlength="300" placeholder="sb_publishable_... 또는 eyJhbGci..." value="' + esc(curKey) + '" autocomplete="off" spellcheck="false" aria-label="Supabase Anon Key">' +
+      '      <div class="field-row">' +
+      '        <button class="btn btn-charcoal" data-action="supa-test">' + UI.link + '연결 테스트</button>' +
+      '        <button class="btn btn-soft" data-action="supa-disconnect">연결 해제</button>' +
+      '      </div>' +
+      '      <p class="field-hint">공개(publishable/anon) 키만 입력하세요 · service_role/secret 키는 절대 넣지 마세요. 두 태블릿 모두 같은 설정으로 열면 됩니다.</p>' +
       '    </div>' +
       '  </section>' +
       '  <section class="scard">' +
       '    <div class="scard-title">' + UI.store + '부스 이름</div>' +
       '    <div class="scard-body">' +
-      '      <p class="csv-desc">환영 화면 · 주문 화면 · 현황판에 표시되는 이름입니다.</p>' +
+      '      <p class="scard-desc">환영 화면 · 주문 화면 · 현황판에 표시되는 이름입니다.</p>' +
       '      <div class="field-label">부스 이름</div>' +
       '      <div class="field-row">' +
       '        <input class="input" data-input="booth-name" data-focus-key="booth-name" maxlength="24" value="' + esc(S.boothInput !== null ? S.boothInput : st.boothName) + '" autocomplete="off">' +
@@ -1327,7 +1789,7 @@
       '  <section class="scard">' +
       '    <div class="scard-title">' + UI.lock + '스태프 PIN 변경</div>' +
       '    <div class="scard-body">' +
-      '      <p class="csv-desc">관리자 모드와 호출 현황판을 잠그는 PIN입니다. <b>초기 PIN은 1234</b>, 숫자 4~8자리.</p>' +
+      '      <p class="scard-desc">관리자 모드와 호출 현황판을 잠그는 PIN입니다. 숫자 4~8자리로 입력하세요.</p>' +
       '      <div class="pin-fields">' +
       '        <input class="input" type="password" inputmode="numeric" data-input="pin-new" data-focus-key="pin-new" maxlength="8" placeholder="새 PIN" value="' + esc(S.pinNew) + '" autocomplete="off">' +
       '        <input class="input" type="password" inputmode="numeric" data-input="pin-new2" data-focus-key="pin-new2" maxlength="8" placeholder="새 PIN 확인" value="' + esc(S.pinNew2) + '" autocomplete="off">' +
@@ -1372,6 +1834,7 @@
       '    </div>' +
       '    <div class="admin-top-right">' +
       syncPill(false) +
+      '      <button class="btn btn-soft btn-compact" data-action="test-sound" title="띵동! 소리 테스트" aria-label="띵동 소리 테스트">' + UI.bell + '띵동!</button>' +
       '      <button class="icon-btn' + (S.soundOn ? '' : ' off') + '" data-action="toggle-sound" aria-label="알림음 ' + (S.soundOn ? '끄기' : '켜기') + '" title="주문 알림음 ' + (S.soundOn ? '켜짐' : '꺼짐') + '">' + (S.soundOn ? UI.soundOn : UI.soundOff) + '</button>' +
       '    </div>' +
       '  </header>' +
@@ -1382,7 +1845,6 @@
       '      <button class="admin-tab' + (S.adminTab === 'stats' ? ' active' : '') + '" data-action="admin-tab" data-tab="stats">통계·설정</button>' +
       '    </nav>' +
       '    <div class="toolbar-right">' +
-      '      <button class="btn btn-soft" data-action="test-sound">' + (S.soundOn ? UI.soundOn : UI.soundOff) + '소리 테스트</button>' +
       '      <button class="btn btn-charcoal" data-action="open-board">' + UI.board + '호출 현황판</button>' +
       '      <button class="btn btn-black" data-action="open-sub">' + UI.arrowUpRight + '주문 화면 열기</button>' +
       '    </div>' +
@@ -1408,6 +1870,8 @@
       : '<div class="bp-empty">잠시만 기다려 주세요</div>';
     var doneHtml = doneO.length
       ? doneO.map(function (o) {
+          var nm = cleanName(o.customerName);
+          if (nm) return '<div class="bp-num called has-name">#' + pad3(o.orderNo) + '<small class="bp-name">' + esc(nm) + '</small></div>';
           return '<div class="bp-num called">#' + pad3(o.orderNo) + '<small>가지러 오세요!</small></div>';
         }).join('')
       : '<div class="bp-empty">가지러 오실 주문이 없습니다</div>';
@@ -1418,6 +1882,8 @@
       '    <div class="brand"><span class="brand-mark">' + UI.logo + '</span><span class="brand-name">' + esc(st.boothName) + '</span></div>' +
       '    <span class="board-title"><span class="tag">LIVE</span>호출 현황판</span>' +
       '    <span class="board-clock" data-board-clock>' + clockText() + '</span>' +
+      '    <button class="icon-btn board-sound' + (S.soundOn ? '' : ' off') + '" data-action="toggle-sound" aria-label="알림음 ' + (S.soundOn ? '끄기' : '켜기') + '" title="띵동 알림음 ' + (S.soundOn ? '켜짐' : '꺼짐') + '">' + (S.soundOn ? UI.soundOn : UI.soundOff) + '</button>' +
+      '    <button class="btn btn-soft board-test" data-action="test-sound" title="띵동! 소리 테스트">' + UI.bell + '띵동!</button>' +
       '    <button class="btn btn-soft" data-action="close-board">' + UI.back + '관리자로 돌아가기</button>' +
       '  </header>' +
       '  <main class="board-main">' +
@@ -1436,39 +1902,6 @@
   }
 
   // ====== 렌더: 모달 · 토스트 ======
-  function confirmOrderSheet() {
-    var st = S.state;
-    var menuById = {};
-    st.menu.forEach(function (m) { menuById[m.id] = m; });
-    var entries = Object.keys(S.cart.items)
-      .filter(function (id) { return S.cart.items[id] > 0; })
-      .map(function (id) { return [id, S.cart.items[id]]; });
-    var totalQty = entries.reduce(function (a, e) { return a + e[1]; }, 0);
-    var items = entries.map(function (e) {
-      var m = menuById[e[0]];
-      return '<div class="sheet-item"><span>' + esc(m ? m.name : e[0]) + '</span><span class="qty">×' + e[1] + '</span></div>';
-    }).join('');
-    var memoText = cleanMemo(S.cart.memo);
-    var memo = memoText ? '<div class="sheet-memo">' + UI.user + '<span>메모 · ' + esc(memoText) + '</span></div>' : '';
-    var typeLabel = TYPE_LABEL[S.cart.type] || TYPE_LABEL.dine_in;
-    return (
-      '<div class="modal-overlay" data-action="overlay-close">' +
-      '  <div class="sheet" role="dialog" aria-modal="true" aria-label="주문 내용 확인">' +
-      '    <div class="sheet-title">주문 내용을 확인해 주세요</div>' +
-      '    <div class="sheet-type-row"><span class="badge badge-type type-' + S.cart.type + '">' + typeLabel + '</span><span>접수하면 주문번호가 발급됩니다</span></div>' +
-      '    <div class="sheet-items">' + items + '</div>' +
-      memo +
-      '    <div class="sheet-total"><span class="lbl">총 수량</span><span class="val">' + totalQty + '<small>개</small></span></div>' +
-      '    <div class="sheet-note">' + UI.gift + '<span>모든 메뉴는 <b>무료</b>입니다 · 주문번호를 부르면 카운터에서 받아 가세요</span></div>' +
-      '    <div class="sheet-actions">' +
-      '      <button class="btn btn-cancel" data-action="close-modal"' + (S.busy ? ' disabled' : '') + '>다시 고르기</button>' +
-      '      <button class="btn btn-confirm" data-action="submit-order"' + (S.busy ? ' disabled' : '') + '>' + (S.busy ? '접수 중…' : '주문 접수하기') + '</button>' +
-      '    </div>' +
-      '  </div>' +
-      '</div>'
-    );
-  }
-
   function confirmDialog(m) {
     return (
       '<div class="modal-overlay" data-action="overlay-close">' +
@@ -1487,8 +1920,7 @@
   function renderModal() {
     var root = document.getElementById('modal-root');
     if (!S.modal) { root.innerHTML = ''; return; }
-    if (S.modal.kind === 'confirm-order') root.innerHTML = confirmOrderSheet();
-    else if (S.modal.kind === 'confirm') root.innerHTML = confirmDialog(S.modal);
+    if (S.modal.kind === 'confirm') root.innerHTML = confirmDialog(S.modal);
     else root.innerHTML = '';
   }
 
@@ -1519,7 +1951,10 @@
     }
     var html;
     if (S.page === 'sub') {
-      html = S.subView === 'welcome' ? viewWelcome() : S.subView === 'order' ? viewOrder() : viewComplete();
+      html = S.subView === 'welcome' ? viewWelcome()
+        : S.subView === 'party' ? viewPartySize()
+        : S.subView === 'order' ? viewOrder()
+        : viewComplete();
     } else if (S.page === 'admin') {
       html = S.adminPin ? viewAdmin() : viewPin('admin');
     } else {
@@ -1571,15 +2006,9 @@
     var target = S.page === 'board' ? 'board' : 'admin';
     var pin = S.pin.input;
     if (!pin) return;
-    var ok = false;
-    try {
-      ok = await verifyPin(pin);
-    } catch (e) {
-      S.pin.error = (e && e.message) || 'PIN을 확인할 수 없습니다';
-      render();
-      return;
-    }
-    if (!ok) {
+    var hash = sha256Hex(pin);
+    var expected = currentPinHash();
+    if (hash !== expected) {
       S.pin.error = 'PIN이 올바르지 않습니다';
       S.pin.shake = true;
       S.pin.input = '';
@@ -1590,14 +2019,14 @@
     S.pin.error = '';
     S.pin.input = '';
     if (target === 'board') {
-      S.boardPin = pin;
-      try { sessionStorage.setItem(BOARD_PIN_KEY, pin); } catch (_) {}
+      S.boardPin = hash;
+      try { sessionStorage.setItem(BOARD_PIN_KEY, hash); } catch (_) {}
     } else {
-      S.adminPin = pin;
-      try { sessionStorage.setItem(ADMIN_PIN_KEY, pin); } catch (_) {}
+      S.adminPin = hash;
+      try { sessionStorage.setItem(ADMIN_PIN_KEY, hash); } catch (_) {}
       S.adminTab = 'orders';
     }
-    getAudio(); // 사용자 제스처 시점에 오디오 준비
+    getAudio(); // 사용자 제스처 시점에 오디오 잠금 해제
     render();
   }
 
@@ -1608,28 +2037,63 @@
     S.menuDirty = false;
     S.page = 'sub';
     S.subView = 'welcome';
+    S.partyFrom = 'welcome';
     S.pin.input = '';
     S.pin.error = '';
     if (!silent) toast('관리자 모드를 종료했습니다');
     render();
   }
-  function handleAuthFail() {
-    S.adminPin = '';
-    try { sessionStorage.removeItem(ADMIN_PIN_KEY); } catch (_) {}
-    S.menuDraft = null;
-    S.menuDirty = false;
-    toast('PIN이 올바르지 않습니다 · 다시 잠금', true);
-    render();
+
+  // 데이터 소스(Supabase ↔ 로컬)를 바꿔도 이 탭의 관리자/현황판 세션은 유지합니다.
+  function preserveAuthAcrossSwitch(keepAdmin, keepBoard) {
+    if (keepAdmin) {
+      S.adminPin = currentPinHash();
+      try { sessionStorage.setItem(ADMIN_PIN_KEY, S.adminPin); } catch (_) {}
+    }
+    if (keepBoard) {
+      S.boardPin = currentPinHash();
+      try { sessionStorage.setItem(BOARD_PIN_KEY, S.boardPin); } catch (_) {}
+    }
   }
 
   // ====== 동작: 서브 주문 ======
   function goWelcome() {
     S.subView = 'welcome';
+    S.partyFrom = 'welcome';
     S.activeOrderId = null;
     S.completeDeadline = null;
-    S.cart = { type: 'dine_in', items: {}, memo: '' };
+    S.cart = { partySize: 1, items: {}, customerName: '' };
+    S.nameError = false;
     S.cat = 'all';
     render();
+  }
+  function startOrder() {
+    S.cart.partySize = clampParty(S.cart.partySize || 1);
+    S.partyFrom = 'welcome';
+    S.subView = 'party';
+    render();
+  }
+  function editParty() {
+    S.partyFrom = 'order';
+    S.subView = 'party';
+    render();
+  }
+  function setParty(n) {
+    S.cart.partySize = clampParty(n);
+    render();
+  }
+  function stepParty(delta) {
+    S.cart.partySize = clampParty((S.cart.partySize || 1) + delta);
+    render();
+  }
+  function confirmParty() {
+    S.cat = 'all';
+    S.subView = 'order';
+    render();
+  }
+  function backFromParty() {
+    if (S.partyFrom === 'order') { S.subView = 'order'; render(); }
+    else goWelcome();
   }
   function onAddItem(id) {
     var m = S.state.menu.find(function (x) { return x.id === id; });
@@ -1648,9 +2112,21 @@
     render();
   }
   function closeModal() {
-    if (S.modal && S.modal.kind === 'confirm-order' && S.busy) return;
+    if (!S.modal) return;
     S.modal = null;
     renderModal();
+  }
+
+  function flashNameError() {
+    S.nameError = true;
+    render();
+    var block = document.querySelector('[data-name-block]');
+    var inp = document.querySelector('[data-input="cart-name"]');
+    if (block) { block.classList.remove('shake'); void block.offsetWidth; block.classList.add('shake'); }
+    if (inp) {
+      try { inp.focus({ preventScroll: false }); } catch (_) { try { inp.focus(); } catch (__) {} }
+      try { inp.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+    }
   }
 
   async function submitOrder() {
@@ -1658,37 +2134,41 @@
     var entries = Object.keys(S.cart.items)
       .filter(function (id) { return S.cart.items[id] > 0; })
       .map(function (id) { return { id: id, qty: S.cart.items[id] }; });
-    if (!entries.length) return;
+    if (!entries.length) { toast('메뉴를 먼저 담아 주세요', true); return; }
+    var name = cleanName(S.cart.customerName);
+    if (!name) { flashNameError(); return; }
+    S.nameError = false;
     S.busy = true;
-    renderModal();
+    var btn = document.querySelector('.cart-submit');
+    if (btn) {
+      btn.disabled = true;
+      var lbl = btn.querySelector('.cart-submit-label');
+      if (lbl) lbl.textContent = '접수 중…';
+    }
     try {
-      var payload = { type: S.cart.type, items: entries, memo: cleanMemo(S.cart.memo) };
-      var res;
-      if (S.mode === 'local') res = localCreateOrder(payload);
-      else res = await cloudFetch('/api/orders', { method: 'POST', body: payload });
+      var payload = { party_size: clampParty(S.cart.partySize), customer_name: name, items: entries };
+      var res = await createOrder(payload);
       S.activeOrderId = res.order.id;
       S.completeDeadline = null;
       S.subView = 'complete';
       S.modal = null;
-      S.cart.items = {};
-      S.cart.memo = '';
+      S.cart = { partySize: 1, items: {}, customerName: '' };
+      S.nameError = false;
       S.busy = false;
       await refreshState(true);
-      // refreshState 가 상태를 갱신하지 못한 경우에도 완료 화면은 표시
-      if (!S.state.orders.some(function (o) { return o.id === S.activeOrderId; })) {
-        S.state.orders.push(normalizeState({ orders: [res.order] }).orders[0]);
+      if (!S.state.orders.some(function (o) { return String(o.id) === String(S.activeOrderId); })) {
+        S.state.orders.push(mapOrderRow(res.order));
       }
       syncCompleteScreen();
       render();
     } catch (e) {
       S.busy = false;
       if (e && e.code === 'SOLD_OUT') {
-        S.modal = null;
         toast(e.message, true);
         await refreshState(true);
       } else {
-        renderModal();
         toast((e && e.message) || '주문을 접수하지 못했습니다', true);
+        render();
       }
     }
   }
@@ -1704,25 +2184,23 @@
   function toggleSound() {
     S.soundOn = !S.soundOn;
     try { localStorage.setItem(SOUND_KEY, S.soundOn ? '1' : '0'); } catch (_) {}
-    if (S.soundOn) { getAudio(); playChime('new'); }
-    toast(S.soundOn ? '주문 알림음을 켰습니다' : '주문 알림음을 껐습니다');
+    if (S.soundOn) { getAudio(); playChime('dingdong'); }
+    toast(S.soundOn ? '띵동 알림음을 켰습니다' : '띵동 알림음을 껐습니다');
     render();
   }
 
   async function changeOrderStatus(id, status) {
     try {
-      if (S.mode === 'local') localPatchOrder(id, status);
-      else await cloudFetch('/api/orders/' + encodeURIComponent(id), { method: 'PATCH', pin: S.adminPin, body: { status: status } });
+      await patchOrderStatus(id, status);
       await refreshState(false);
     } catch (e) {
-      if (e && e.status === 401) { handleAuthFail(); return; }
       toast((e && e.message) || '상태를 변경하지 못했습니다', true);
       await refreshState(true);
     }
   }
 
   function askCancelOrder(id) {
-    var o = S.state.orders.find(function (x) { return x.id === id; });
+    var o = S.state.orders.find(function (x) { return String(x.id) === String(id); });
     if (!o) return;
     S.modal = {
       kind: 'confirm', tone: 'danger',
@@ -1735,14 +2213,14 @@
   }
 
   function recallOrder(id) {
-    var o = S.state.orders.find(function (x) { return x.id === id; });
+    var o = S.state.orders.find(function (x) { return String(x.id) === String(id); });
     if (!o) return;
-    playChime('done');
+    playChime('dingdong');
     S.pulseIds[o.id] = true;
     setTimeout(function () { delete S.pulseIds[o.id]; }, 3200);
-    var card = document.querySelector('[data-order-id="' + id + '"]');
+    var card = document.querySelector('[data-order-id="' + String(id).replace(/"/g, '') + '"]');
     if (card) { card.classList.remove('pulse'); void card.offsetWidth; card.classList.add('pulse'); }
-    toast('#' + pad3(o.orderNo) + ' 호출!');
+    toast('#' + pad3(o.orderNo) + ' ' + (o.customerName ? o.customerName + ' 호출!' : '호출!'));
   }
 
   async function runConfirm() {
@@ -1765,13 +2243,11 @@
 
   async function doReset() {
     try {
-      if (S.mode === 'local') localReset();
-      else await cloudFetch('/api/orders/reset', { method: 'POST', pin: S.adminPin, body: {} });
+      await resetOrders();
       await refreshState(false);
       toast('오늘 주문을 초기화했습니다 · 다음 주문은 #001부터');
       render();
     } catch (e) {
-      if (e && e.status === 401) { handleAuthFail(); return; }
       toast((e && e.message) || '초기화하지 못했습니다', true);
     }
   }
@@ -1806,7 +2282,7 @@
     if (!draft) return;
     if (draft.length < 1) { toast('메뉴는 최소 1개 이상 있어야 합니다', true); return; }
     for (var i = 0; i < draft.length; i++) {
-      if (!String(draft[i].name || '').trim()) { toast('메뉴 이름을 입력해 주세요', true); return; }
+      if (!cleanText(draft[i].name, 24)) { toast('메뉴 이름을 입력해 주세요', true); return; }
     }
     var items = draft.map(function (d) {
       return {
@@ -1814,21 +2290,21 @@
         name: String(d.name).trim(),
         category: d.category,
         icon: safeIcon(d),
+        description: d.description || '',
+        imageUrl: d.imageUrl || '',
         temp: d.temp || null,
         soldOut: !!d.soldOut,
         stock: d.stock === '' || d.stock === undefined ? null : d.stock,
       };
     });
     try {
-      if (S.mode === 'local') localPutMenu(items);
-      else await cloudFetch('/api/menu', { method: 'PUT', pin: S.adminPin, body: { items: items } });
+      await putMenu(items);
       S.menuDirty = false;
       S.menuDraft = null;
-      await refreshState(false);
+      await refreshState(true);
       toast(fromToggle ? '품절 상태를 저장했습니다' : '메뉴를 저장했습니다');
       render();
     } catch (e) {
-      if (e && e.status === 401) { handleAuthFail(); return; }
       toast((e && e.message) || '메뉴를 저장하지 못했습니다', true);
       await refreshState(true);
     }
@@ -1865,7 +2341,7 @@
 
   function addMenuItem() {
     var d = S.addDraft;
-    var name = String(d.name || '').trim();
+    var name = cleanText(d.name, 24);
     if (!name) {
       toast('새 메뉴 이름을 입력해 주세요', true);
       var inp = document.getElementById('add-name');
@@ -1874,11 +2350,11 @@
     }
     var draft = ensureDraft();
     if (draft.length >= 60) { toast('메뉴는 60개까지 등록할 수 있습니다', true); return; }
-    if (draft.some(function (x) { return String(x.name || '').trim() === name; })) { toast('같은 이름의 메뉴가 이미 있습니다', true); return; }
+    if (draft.some(function (x) { return cleanText(x.name, 24) === name; })) { toast('같은 이름의 메뉴가 이미 있습니다', true); return; }
     S.newKeySeq += 1;
     draft.push({
       _key: 'new_' + S.newKeySeq, id: null, name: name, category: d.category,
-      icon: ICONS[d.icon] ? d.icon : 'candy', temp: d.temp || null, soldOut: false,
+      icon: ICONS[d.icon] ? d.icon : 'candy', description: '', imageUrl: '', temp: d.temp || null, soldOut: false,
       stock: clampStock(d.stock), sort: draft.length + 1,
     });
     S.addDraft = { name: '', category: d.category, temp: null, stock: '', icon: d.icon };
@@ -1893,17 +2369,15 @@
 
   // ----- 설정 · 데이터 -----
   async function saveBooth() {
-    var val = String(S.boothInput !== null ? S.boothInput : S.state.boothName).trim();
+    var val = cleanText(String(S.boothInput !== null ? S.boothInput : S.state.boothName), 24);
     if (!val) { toast('부스 이름을 입력해 주세요', true); return; }
     try {
-      if (S.mode === 'local') localPutSettings({ boothName: val });
-      else await cloudFetch('/api/settings', { method: 'PUT', pin: S.adminPin, body: { boothName: val } });
+      await putSettings({ boothName: val });
       S.boothInput = null;
-      await refreshState(false);
+      await refreshState(true);
       toast('부스 이름을 저장했습니다');
       render();
     } catch (e) {
-      if (e && e.status === 401) { handleAuthFail(); return; }
       toast((e && e.message) || '저장하지 못했습니다', true);
     }
   }
@@ -1914,18 +2388,97 @@
     if (!/^\d{4,8}$/.test(p1)) { toast('PIN은 숫자 4~8자리로 입력해 주세요', true); return; }
     if (p1 !== p2) { toast('새 PIN과 확인 입력이 일치하지 않습니다', true); return; }
     try {
-      if (S.mode === 'local') localPutSettings({ newPin: p1 });
-      else await cloudFetch('/api/settings', { method: 'PUT', pin: S.adminPin, body: { newPin: p1 } });
+      await putSettings({ newPin: p1 });
       S.pinNew = '';
       S.pinNew2 = '';
-      await refreshState(false);
+      await refreshState(true);
       lockAdmin(true);
       toast('PIN을 변경했습니다 · 새 PIN으로 다시 잠급니다');
       render();
     } catch (e) {
-      if (e && e.status === 401) { handleAuthFail(); return; }
       toast((e && e.message) || 'PIN을 변경하지 못했습니다', true);
     }
+  }
+
+  async function testSupabase() {
+    var cfg = activeCfg();
+    var url = String(S.supaUrlInput !== null ? S.supaUrlInput : cfg.url).trim().replace(/\/+$/, '');
+    var key = String(S.supaKeyInput !== null ? S.supaKeyInput : cfg.key).trim();
+    if (!url || !key) { toast('Project URL과 Anon Key를 모두 입력해 주세요', true); return; }
+    if (!/^https?:\/\//i.test(url)) { toast('Project URL은 https:// 로 시작해야 합니다', true); return; }
+    var btn = document.querySelector('[data-action="supa-test"]');
+    if (btn) { btn.disabled = true; }
+    var made = makeSupaClient({ url: url, key: key });
+    if (!made.client) {
+      if (btn) btn.disabled = false;
+      toast('Supabase 라이브러리를 불러오지 못했습니다 · 인터넷 연결을 확인해 주세요', true);
+      return;
+    }
+    var probe = await withTimeout(made.client.from('kiosk_settings').select('key').limit(1), 12000);
+    if (probe.error) {
+      disposeClient(made.client);
+      if (btn) btn.disabled = false;
+      var msg = String(probe.error.message || '연결 실패');
+      if (/Could not find the table|PGRST205|schema cache/i.test(msg)) msg = '테이블이 없습니다 · supabase/schema.sql을 먼저 실행해 주세요';
+      toast('Supabase 연결 실패: ' + msg, true);
+      return;
+    }
+    disposeClient(made.client);
+    try { localStorage.setItem(SUPABASE_CFG_KEY, JSON.stringify({ url: url, key: key })); } catch (_) {}
+    S.supaUrlInput = null;
+    S.supaKeyInput = null;
+    var ok = await switchToSupabase({ url: url, key: key, source: 'saved' }, true);
+    if (ok) toast('Supabase 연결 성공 · 실시간 연동을 시작합니다');
+    else { toast('Supabase 연결에 실패했습니다', true); render(); }
+  }
+
+  async function switchToSupabase(cfg, fromUser) {
+    var keepAdmin = !!S.adminPin;
+    var keepBoard = !keepAdmin && !!S.boardPin;
+    stopRealtime();
+    S.supa = null;
+    S.supaCfg = null;
+    var res = await connectSupabase(cfg);
+    if (!res.ok) {
+      if (fromUser) toast('Supabase 연결 실패: ' + (res.reason || '연결 오류'), true);
+      return false;
+    }
+    S.mode = 'supabase';
+    S.sync = 'supabase';
+    S.lastSig = '';
+    S.lastRev = -1;
+    S.nextSupaTry = 0;
+    await refreshState(true);
+    startRealtime();
+    preserveAuthAcrossSwitch(keepAdmin, keepBoard);
+    updateSyncPills();
+    render();
+    return true;
+  }
+
+  function disconnectSupabaseAction() {
+    var keepAdmin = !!S.adminPin;
+    var keepBoard = !keepAdmin && !!S.boardPin;
+    try { localStorage.setItem(SUPABASE_CFG_KEY, JSON.stringify({ disabled: true })); } catch (_) {}
+    var cfg = activeCfg();
+    S.supaUrlInput = cfg.url || null;
+    S.supaKeyInput = cfg.key || null;
+    stopRealtime();
+    disposeClient(S.supa);
+    S.supa = null;
+    S.supaCfg = null;
+    S.mode = 'local';
+    S.sync = 'local';
+    S.lastSig = '';
+    S.lastRev = -1;
+    S.nextSupaTry = 0;
+    refreshState(true).then(function () {
+      preserveAuthAcrossSwitch(keepAdmin, keepBoard);
+      updateSyncPills();
+      render();
+    });
+    toast('Supabase 연결을 해제했습니다 · 로컬 모드로 전환합니다');
+    render();
   }
 
   async function copyUrl(target) {
@@ -1952,38 +2505,6 @@
     toast(ok ? (target === 'admin' ? '메인 태블릿 주소를 복사했습니다' : '서브 태블릿 주소를 복사했습니다') : '주소를 복사하지 못했습니다 · 길게 눌러 복사해 주세요', !ok);
   }
 
-  function csvEscape(v) {
-    var s = String(v === null || v === undefined ? '' : v);
-    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-  }
-  function buildCsv(state) {
-    var header = ['주문번호', '주문시각', '유형', '메뉴', '총수량', '상태', '메모'];
-    var orders = state.orders.filter(function (o) { return o.day === state.day; }).sort(function (a, b) { return a.orderNo - b.orderNo; });
-    var lines = [header.map(csvEscape).join(',')];
-    orders.forEach(function (o) {
-      var menuText = o.items.map(function (it) { return it.name + ' x' + it.qty; }).join(' / ');
-      lines.push([
-        '#' + pad3(o.orderNo), kstDateTime(o.createdAt), TYPE_LABEL[o.type] || o.type,
-        menuText, o.totalQty, STATUS_LABEL[o.status] || o.status, o.memo || '',
-      ].map(csvEscape).join(','));
-    });
-    return '\uFEFF' + lines.join('\r\n') + '\r\n';
-  }
-  function exportCsv() {
-    if (!S.state) return;
-    var csv = buildCsv(S.state);
-    var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement('a');
-    a.href = url;
-    a.download = 'festival-kiosk-orders-' + S.state.day + '.csv';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(function () { URL.revokeObjectURL(url); }, 2500);
-    toast('CSV 다운로드 완료 · ' + S.state.day);
-  }
-
   // ====== 이벤트 ======
   function onClick(e) {
     var el = e.target.closest ? e.target.closest('[data-action]') : null;
@@ -1999,18 +2520,29 @@
         S.pin.error = '';
         render();
         break;
-      case 'choose-type':
-        S.cart = { type: el.getAttribute('data-type'), items: {}, memo: '' };
-        S.cat = 'all';
-        S.subView = 'order';
-        render();
+      case 'start-order':
+        startOrder();
         break;
       case 'go-welcome':
         goWelcome();
         break;
-      case 'set-type':
-        S.cart.type = el.getAttribute('data-type');
-        render();
+      case 'set-party':
+        setParty(el.getAttribute('data-party'));
+        break;
+      case 'party-dec':
+        if (!el.disabled) stepParty(-1);
+        break;
+      case 'party-inc':
+        if (!el.disabled) stepParty(1);
+        break;
+      case 'confirm-party':
+        confirmParty();
+        break;
+      case 'party-back':
+        backFromParty();
+        break;
+      case 'edit-party':
+        editParty();
         break;
       case 'set-cat':
         S.cat = el.getAttribute('data-cat');
@@ -2031,22 +2563,18 @@
         break;
       case 'clear-cart':
         S.cart.items = {};
-        S.cart.memo = '';
+        S.cart.customerName = '';
+        S.nameError = false;
         render();
         break;
-      case 'open-confirm':
-        if (el.disabled) break;
-        S.modal = { kind: 'confirm-order' };
-        renderModal();
+      case 'submit-order':
+        if (!el.disabled) submitOrder();
         break;
       case 'close-modal':
         closeModal();
         break;
       case 'confirm-modal':
         runConfirm();
-        break;
-      case 'submit-order':
-        submitOrder();
         break;
       case 'pin-key':
         onPinKey(el.getAttribute('data-key'));
@@ -2071,9 +2599,8 @@
         break;
       case 'test-sound':
         getAudio();
-        playChime('new');
-        setTimeout(function () { playChime('done'); }, 800);
-        toast('주문 알림음 테스트');
+        playChime('dingdong');
+        toast('띵동! 소리 테스트');
         break;
       case 'open-board':
         S.page = 'board';
@@ -2122,17 +2649,20 @@
       case 'save-pin':
         savePin();
         break;
+      case 'supa-test':
+        testSupabase();
+        break;
+      case 'supa-disconnect':
+        disconnectSupabaseAction();
+        break;
       case 'copy-url':
         copyUrl(el.getAttribute('data-target'));
-        break;
-      case 'export-csv':
-        exportCsv();
         break;
       case 'reset-orders':
         S.modal = {
           kind: 'confirm', tone: 'danger',
           title: '오늘 주문을 모두 초기화할까요?',
-          message: '모든 주문 내역이 삭제되고 주문번호가 #001부터 다시 시작됩니다. 되돌릴 수 없습니다.',
+          message: '오늘 주문 내역이 삭제되고 주문번호가 #001부터 다시 시작됩니다. 되돌릴 수 없습니다.',
           confirmLabel: '초기화', cancelLabel: '취소',
           action: { type: 'reset-orders' },
         };
@@ -2150,10 +2680,18 @@
     if (!kind) return;
     var val = t.value;
 
-    if (kind === 'cart-memo') {
-      S.cart.memo = String(val).slice(0, 30);
+    if (kind === 'cart-name') {
+      S.cart.customerName = String(val).slice(0, 20);
+      if (S.nameError && String(val).trim()) {
+        S.nameError = false;
+        var blk = document.querySelector('[data-name-block]');
+        if (blk) blk.classList.remove('invalid', 'shake');
+        t.setAttribute('aria-invalid', 'false');
+      }
       return;
     }
+    if (kind === 'supa-url') { S.supaUrlInput = String(val).slice(0, 200); return; }
+    if (kind === 'supa-key') { S.supaKeyInput = String(val).slice(0, 300); return; }
     if (kind === 'booth-name') { S.boothInput = String(val).slice(0, 24); return; }
     if (kind === 'pin-new') { S.pinNew = String(val).replace(/\D/g, '').slice(0, 8); return; }
     if (kind === 'pin-new2') { S.pinNew2 = String(val).replace(/\D/g, '').slice(0, 8); return; }
@@ -2191,6 +2729,11 @@
     if (e.key === 'Enter' && e.target && e.target.id === 'add-name') {
       e.preventDefault();
       addMenuItem();
+      return;
+    }
+    if (e.key === 'Enter' && e.target && e.target.getAttribute && e.target.getAttribute('data-input') === 'cart-name') {
+      e.preventDefault();
+      submitOrder();
     }
   }
 
@@ -2203,11 +2746,12 @@
     document.addEventListener('change', onInput);
     document.addEventListener('keydown', onKeyDown);
     window.addEventListener('storage', function (e) {
-      if (S.mode === 'local' && e.key === STORAGE_KEY) refreshState(false);
+      if (S.mode === 'local' && (e.key === STORAGE_KEY || e.key === null)) refreshState(false);
     });
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') { requestWakeLock(); pollTick(); }
     });
+    window.addEventListener('online', function () { pollTick(); });
   }
 
   // ====== 화면 꺼짐 방지 (지원 기기에서만) ======
@@ -2222,6 +2766,28 @@
   }
 
   async function pollTick() {
+    if (S.mode === 'supabase') {
+      await refreshState(false);
+      return;
+    }
+    // 로컬 모드이지만 Supabase 설정이 있으면 30초마다 재연결 시도
+    // (SQL 스키마 실행 직후 재접속 없이 자동으로 실시간 연동으로 넘어갑니다)
+    var cfg = activeCfg();
+    if (cfg.url && cfg.key && supaLibReady() && Date.now() >= (S.nextSupaTry || 0)) {
+      S.nextSupaTry = Date.now() + SUPA_RETRY_MS;
+      var res = await connectSupabase(cfg);
+      if (res.ok) {
+        S.mode = 'supabase';
+        S.sync = 'supabase';
+        S.lastSig = '';
+        S.lastRev = -1;
+        await refreshState(true);
+        startRealtime();
+        updateSyncPills();
+        render();
+        return;
+      }
+    }
     await refreshState(false);
   }
 
@@ -2232,24 +2798,27 @@
     S.page = modeParam === 'admin' ? 'admin' : modeParam === 'board' ? 'board' : 'sub';
     try { S.soundOn = localStorage.getItem(SOUND_KEY) !== '0'; } catch (_) { S.soundOn = true; }
 
-    await detectBackend();
+    // 1) Supabase 설정이 있으면 연결 시도 → 실패/미설정이면 조용히 로컬 모드
+    var cfg = activeCfg();
+    if (cfg.url && cfg.key && supaLibReady()) {
+      var res = await connectSupabase(cfg);
+      if (res.ok) { S.mode = 'supabase'; S.sync = 'supabase'; }
+      else { S.mode = 'local'; S.sync = 'local'; S.nextSupaTry = Date.now() + SUPA_RETRY_MS; }
+    } else {
+      S.mode = 'local';
+      S.sync = 'local';
+    }
     await refreshState(true);
+    if (S.mode === 'supabase') startRealtime();
 
     // 세션(탭) 동안만 유지되는 관리자 인증 복원
     try {
       S.adminPin = sessionStorage.getItem(ADMIN_PIN_KEY) || '';
       S.boardPin = sessionStorage.getItem(BOARD_PIN_KEY) || '';
     } catch (_) {}
-    if (S.adminPin) {
-      var adminOk = false;
-      try { adminOk = await verifyPin(S.adminPin); } catch (_) { adminOk = false; }
-      if (!adminOk) { S.adminPin = ''; try { sessionStorage.removeItem(ADMIN_PIN_KEY); } catch (_) {} }
-    }
-    if (S.boardPin) {
-      var boardOk = false;
-      try { boardOk = await verifyPin(S.boardPin); } catch (_) { boardOk = false; }
-      if (!boardOk) { S.boardPin = ''; try { sessionStorage.removeItem(BOARD_PIN_KEY); } catch (_) {} }
-    }
+    var pinHash = currentPinHash();
+    if (S.adminPin && S.adminPin !== pinHash) { S.adminPin = ''; try { sessionStorage.removeItem(ADMIN_PIN_KEY); } catch (_) {} }
+    if (S.boardPin && S.boardPin !== pinHash) { S.boardPin = ''; try { sessionStorage.removeItem(BOARD_PIN_KEY); } catch (_) {} }
 
     bindEvents();
     render();
@@ -2257,17 +2826,25 @@
     setInterval(tickClock, 250);
     requestWakeLock();
     window.addEventListener('pointerdown', function () { getAudio(); }, { passive: true });
+    window.addEventListener('click', function () { getAudio(); }, { passive: true });
   }
 
   // 테스트 · 디버그용 훅
   window.__festivalKiosk = {
-    version: '1.0.0',
+    version: '2.0.0',
     getState: function () { return S.state; },
     getUI: function () {
-      return { page: S.page, subView: S.subView, adminTab: S.adminTab, mode: S.mode, sync: S.sync, cart: S.cart, adminPinSet: !!S.adminPin, modal: S.modal ? S.modal.kind : null, menuDirty: S.menuDirty };
+      return {
+        page: S.page, subView: S.subView, partyFrom: S.partyFrom, adminTab: S.adminTab,
+        mode: S.mode, sync: S.sync, partySize: S.cart.partySize, cart: S.cart,
+        adminPinSet: !!S.adminPin, modal: S.modal ? S.modal.kind : null, menuDirty: S.menuDirty,
+        nameError: !!S.nameError, chimeCount: S.chimeCount || 0, lastChimeAt: S.lastChimeAt || 0,
+        soundOn: !!S.soundOn, supaSource: activeCfg().source,
+      };
     },
-    buildCsv: function () { return buildCsv(S.state); },
+    getConfig: function () { return activeCfg(); },
     playChime: playChime,
+    sha256Hex: sha256Hex,
   };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

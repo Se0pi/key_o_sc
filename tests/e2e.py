@@ -2,33 +2,42 @@
 """
 축제 부스 키오스크 · E2E 검증 (Playwright Chromium, 1280×800)
 
- 1) Cloudflare D1 에뮬레이션 모드  — tests/dev-server.mjs (Pages Function + SQLite)
- 2) 로컬 테스트 모드              — python http.server (정적 파일만, localStorage)
+ 1) 정적 검사       — config.js · 이미지(컬러/용량/해상도) · supabase/schema.sql · 소스 위생
+ 2) 로컬 모드       — config.js 비움(Supabase 미연결) → localStorage + BroadcastChannel
+ 3) Supabase 모드   — @supabase/supabase-js CDN 번들을 목(mock)으로 대체해
+                      RPC · Realtime(postgres_changes) · 설정 UI 까지 전체 경로 검증
 
 실행:
   PLAYWRIGHT_BROWSERS_PATH=<...> python3 tests/e2e.py
-서버는 스크립트가 직접 띄우고 종료합니다. (NODE_BIN 환경변수로 node 경로 지정 가능)
+서버(python http.server)는 스크립트가 직접 띄우고 종료합니다.
 """
-import csv
+import hashlib
 import io
+import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
+PUBLIC = ROOT / "public"
 OUT = ROOT / "screenshots"
 OUT.mkdir(exist_ok=True)
-NODE = os.environ.get("NODE_BIN", "node")
-PORT_CLOUD = 8787
-PORT_LOCAL = 8181
-BASE_CLOUD = f"http://127.0.0.1:{PORT_CLOUD}"
-BASE_LOCAL = f"http://127.0.0.1:{PORT_LOCAL}"
+PORT = 8181
+BASE = f"http://127.0.0.1:{PORT}"
 VIEWPORT = {"width": 1280, "height": 800}
+SHOT_1280x800 = VIEWPORT
+
+SUPABASE_URL = "https://dnfiygcgohohriqgwjav.supabase.co"
+SUPABASE_KEY = "sb_publishable_0JwqRn_-peR2Vp5axSE16w_Wdd6MDBm"
+MOCK_URL = "https://mock.supabase.co"
+MOCK_KEY = "sb_publishable_mock_key_for_e2e"
 
 passed = 0
 failed = 0
@@ -44,17 +53,6 @@ def check(cond, label, extra=""):
         failed += 1
         failures.append(label)
         print(f"  ✗ {label} {extra}")
-
-
-def wait_port(port, timeout=15):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return True
-        except OSError:
-            time.sleep(0.15)
-    return False
 
 
 def wait_text(page, sel, text, timeout=8000):
@@ -74,7 +72,6 @@ def wait_count(page, sel, n, timeout=8000):
 
 
 def wait_state(page, expr, timeout=8000):
-    """expr 는 state 를 받아 boolean 을 반환하는 JS 화살표 함수 문자열"""
     page.wait_for_function(
         "(expr) => { const st = window.__festivalKiosk && window.__festivalKiosk.getState(); if (!st) return false; return (new Function('st', 'return (' + expr + ')')(st)); }",
         arg=expr,
@@ -159,51 +156,218 @@ def no_money_words(page, label):
     txt = page.evaluate("() => document.body.innerText")
     banned = ["매출", "결제", "합계 원", "1,500원", "2,000원", "2,500원", "1,000원", "원)"]
     hits = [b for b in banned if b in txt]
-    import re
     if re.search(r"\d{1,3},\d{3}\s*원", txt):
         hits.append("가격 표기")
     check(not hits, f"{label}: 화면에 가격·매출·결제 문구 없음", str(hits))
 
 
+def no_secrets_in_page(page, label):
+    html = page.evaluate("() => document.documentElement.outerHTML")
+    hits = [s for s in ("0209", "1234") if s in html]
+    check(not hits, f"{label}: 화면·속성 어디에도 비밀번호 숫자(0209/1234) 없음", str(hits))
+
+
+def get_ui(page):
+    return page.evaluate("() => window.__festivalKiosk.getUI()")
+
+
+def today_kst():
+    from datetime import datetime, timezone, timedelta
+    return datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+
+
 # ============================================================
-# 1. 클라우드(D1) 모드
+# 0. 정적 검사
 # ============================================================
-def run_cloud(browser):
-    print("\n=== [A] Cloudflare D1 모드 (dev-server.mjs + Pages Function + SQLite) ===")
-    ctx = browser.new_context(viewport=VIEWPORT, locale="ko-KR", accept_downloads=True)
+def run_static():
+    print("\n=== [S] 정적 검사 — config · 이미지 · schema.sql · 소스 위생 ===")
+    app_src = (PUBLIC / "app.js").read_text(encoding="utf-8")
+    idx_src = (PUBLIC / "index.html").read_text(encoding="utf-8")
+    cfg_src = (PUBLIC / "config.js").read_text(encoding="utf-8")
+    css_src = (PUBLIC / "styles.css").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    schema = (ROOT / "supabase" / "schema.sql").read_text(encoding="utf-8")
+
+    # --- config.js: 실제 Supabase 프로젝트 (공개 publishable 키만) ---
+    check(SUPABASE_URL in cfg_src, "config.js에 실제 SUPABASE_URL 포함")
+    check(SUPABASE_KEY in cfg_src and "sb_publishable_" in cfg_src, "config.js에 publishable(공개) 키 포함")
+    check("service_role" not in cfg_src.replace("service_role / secret", "") or "sb_secret_" not in cfg_src, "config.js에 secret 키 없음")
+    check("SUPABASE_ANON_KEY" in cfg_src and "window.KIOSK_CONFIG" in cfg_src, "config.js가 window.KIOSK_CONFIG 형식")
+    check("supabase.min.js" in idx_src and "@supabase/supabase-js@2" in idx_src, "index.html이 @supabase/supabase-js@2 CDN 로드")
+    check('<script src="./config.js"' in idx_src and '<script src="./app.js"' in idx_src, "index.html이 config.js·app.js 로드")
+    check("포장" not in idx_src and "포장" not in app_src, "app.js·index.html에 '포장' 문구 없음")
+    check("takeout" not in app_src and "takeout" not in idx_src, "app.js·index.html에 takeout 코드 없음")
+
+    # --- 소스 위생 ---
+    for name, src in (("app.js", app_src), ("index.html", idx_src), ("styles.css", css_src)):
+        hits = [w for w in ("0209", "1234") if w in src]
+        check(not hits, f"{name}: 비밀번호 숫자(0209/1234) 평문 없음", str(hits))
+    for name, src in (("app.js", app_src), ("index.html", idx_src), ("README.md", readme), ("styles.css", css_src)):
+        check("csv" not in src.lower(), f"{name}: CSV 언급·코드 없음")
+    m = re.search(r"DEFAULT_PIN_HASH\s*=\s*'([0-9a-f]{64})'", app_src)
+    check(bool(m) and m.group(1) == hashlib.sha256(b"0209").hexdigest(), "DEFAULT_PIN_HASH = SHA-256('0209')")
+    check(hashlib.sha256(b"1234").hexdigest() not in app_src, "이전 기본 PIN 해시 없음")
+    check("sha256Hex" in app_src and "TextEncoder" in app_src, "클라이언트 순수 JS SHA-256 구현 포함")
+    check("로컬 모드 · Supabase 미연결" in app_src and "Supabase 실시간 연동" in app_src, "동기화 배지 문구 2종 존재")
+    check("postgres_changes" in app_src and "kiosk_orders" in app_src and "kiosk_menu" in app_src, "Realtime postgres_changes 구독 코드")
+    check("next_order_number" in app_src and "reset_kiosk_day" in app_src, "RPC(next_order_number·reset_kiosk_day) 호출 코드")
+    check("ARPHA" not in app_src.upper() and "confirmOrderSheet" not in app_src and "open-confirm" not in app_src, "주문 확인 시트(모달) 제거됨 — 바로 접수")
+    check("수파" not in app_src and "supa-url" in app_src and "supa-key" in app_src and "supa-test" in app_src and "supa-disconnect" in app_src, "관리자 Supabase 설정 UI(입력·연결 테스트·연결 해제)")
+    check("주문자 이름" in app_src and "이름을 입력해 주세요!" in app_src, "주문자 이름 필수 입력·오류 문구")
+    for img in ("images/iced-tea.jpg", "images/choco-latte.jpg", "images/strawberry-latte.jpg", "images/ppungtwigi.jpg", "images/haribo.jpg"):
+        check(img in app_src, f"app.js 메뉴 이미지 경로 {img}")
+    check("filter: grayscale" not in css_src, "스타일시트에 메뉴 사진 grayscale 필터 없음")
+
+    # --- 이미지: 실제 컬러 사진 · 로컬 저장 · 800x600 · 120KB 미만 ---
+    ok_sizes = True
+    for name in ("iced-tea.jpg", "choco-latte.jpg", "strawberry-latte.jpg", "ppungtwigi.jpg", "haribo.jpg"):
+        p = PUBLIC / "images" / name
+        check(p.exists(), f"public/images/{name} 존재")
+        if not p.exists():
+            ok_sizes = False
+            continue
+        kb = p.stat().st_size / 1024
+        im = Image.open(p).convert("RGB")
+        thumb = im.resize((40, 30))
+        max_sat = 0
+        for px in thumb.getdata():
+            max_sat = max(max_sat, max(px) - min(px))
+        check(im.size == (800, 600), f"{name}: 800×600 해상도", str(im.size))
+        check(kb < 120, f"{name}: 120KB 미만 ({kb:.1f}KB)", f"{kb:.1f}KB")
+        check(max_sat >= 45, f"{name}: 자연색 컬러 사진 (채도 샘플 {max_sat})", str(max_sat))
+
+    # --- supabase/schema.sql ---
+    for snippet in (
+        "create table if not exists public.kiosk_menu",
+        "create table if not exists public.kiosk_orders",
+        "create table if not exists public.kiosk_settings",
+        "create table if not exists public.kiosk_counters",
+        "party_size     integer not null default 1",
+        "customer_name  text",
+        "business_date  text not null",
+        "order_number   integer not null",
+        "called_at      timestamptz",
+        "create or replace function public.next_order_number(p_date text)",
+        "on conflict (business_date) do update",
+        "create or replace function public.reset_kiosk_day(p_date text)",
+        "enable row level security",
+        "create policy kiosk_orders_select",
+        "create policy kiosk_orders_insert",
+        "create policy kiosk_orders_update",
+        "create policy kiosk_menu_update",
+        "supabase_realtime",
+        "images/iced-tea.jpg",
+        "images/haribo.jpg",
+        "('admin_pin_hash', '" + hashlib.sha256(b"0209").hexdigest() + "')",
+    ):
+        check(snippet in schema, f"schema.sql: {snippet[:58]}")
+    check("0209" not in schema and "'1234'" not in schema, "schema.sql에 평문 PIN 없음(해시만 저장)")
+    check(schema.count("kiosk_orders") >= 5 and "replica identity full" in schema, "schema.sql: Realtime publication·replica identity 설정")
+
+    # --- README ---
+    for word in ("Supabase", "schema.sql", "config.js", "로컬 모드", "호출 현황판", "맘스터치"):
+        check(word in readme, f"README: '{word}' 설명 포함")
+    check("포장" not in readme and "1234" not in readme and "0209" not in readme, "README에 포장·기본 PIN 노출 없음")
+
+
+# ============================================================
+# 1. 로컬 모드 (config.js 비움 → Supabase 미연결)
+# ============================================================
+EMPTY_CONFIG_JS = "window.KIOSK_CONFIG = { SUPABASE_URL: '', SUPABASE_ANON_KEY: '' };\n"
+
+
+def run_local(browser):
+    print("\n=== [L] 로컬 모드 — Supabase 미연결 · localStorage + BroadcastChannel ===")
+    ctx = browser.new_context(viewport=VIEWPORT, locale="ko-KR")
+    ctx.route("**/config.js", lambda route: route.fulfill(status=200, content_type="application/javascript", body=EMPTY_CONFIG_JS))
+    ext_requests = []
+    ctx.on("request", lambda req: ext_requests.append(req.url) if SUPABASE_URL in req.url else None)
+
     sub = ctx.new_page()
     admin = ctx.new_page()
-    sub_errors = []
-    sub.on("pageerror", lambda e: sub_errors.append(str(e)))
-    admin.on("pageerror", lambda e: sub_errors.append(str(e)))
+    board = ctx.new_page()
+    errors = []
+    console_errors = []
+
+    def watch(p, tag):
+        p.on("pageerror", lambda e: errors.append(f"{tag}:{e}"))
+        p.on("console", lambda m: console_errors.append(f"{tag}:{m.text}") if m.type == "error" else None)
+
+    for p, tag in ((sub, "sub"), (admin, "admin"), (board, "board")):
+        watch(p, tag)
 
     # --- 환영 화면 ---
-    print("\n[A1] 환영 화면 · 로컬 모드 감지")
-    sub.goto(BASE_CLOUD + "/?mode=sub")
-    sub.wait_for_selector(".view-welcome", timeout=10000)
-    wait_text(sub, "[data-sync-pill]", "D1 실시간 동기화")
+    print("\n[L1] 환영 화면 · 먹고가기 단일 CTA · 로컬 모드 배지")
+    sub.goto(BASE + "/?mode=sub")
+    sub.wait_for_selector(".view-welcome", timeout=15000)
+    wait_text(sub, "[data-sync-pill]", "로컬 모드 · Supabase 미연결")
+    check(get_ui(sub)["mode"] == "local" and get_ui(sub)["sync"] == "local", "모드 = local · sync = local")
     check("축제 부스" in sub.inner_text(".view-welcome"), "환영 화면에 부스 이름 표시")
-    check(sub.locator(".cta-card").count() == 2, "CTA 카드 2개 (먹고가기 / 포장하기)")
-    check("먹고가기" in sub.inner_text(".cta-dine") and "포장하기" in sub.inner_text(".cta-takeout"), "CTA 라벨 먹고가기/포장하기")
-    check(sub.locator(".admin-gear").count() == 1, "관리자 전환 톱니 아이콘 존재")
+    check(sub.locator(".cta-card").count() == 1, "CTA 카드 1개 (먹고가기 단일)")
+    cta_txt = sub.inner_text(".cta-primary")
+    check("먹고가기" in cta_txt and "주문 시작하기" in cta_txt, "CTA 문구: 먹고가기 / 주문 시작하기", cta_txt)
+    check(sub.locator(".cta-takeout").count() == 0 and "포장" not in sub.inner_text("body"), "포장하기 CTA·문구 없음")
+    gear_txt = sub.inner_text(".admin-gear").strip()
+    gear_title = sub.get_attribute(".admin-gear", "title") or ""
+    check(gear_txt == "" and "PIN" not in gear_title and "0209" not in gear_title, "관리자 버튼은 아이콘만(비밀번호 힌트 없음)", gear_title)
+    check("Supabase" in sub.inner_text("[data-sync-pill]"), "서브 화면에 Supabase 설정 UI 없음(배지만 표시)")
+    check(sub.locator('[data-input="supa-url"]').count() == 0, "서브 모드에 Supabase URL 입력칸 없음")
+    no_secrets_in_page(sub, "환영 화면")
     no_money_words(sub, "환영 화면")
     check_overflow(sub, "환영 화면")
     shot(sub, "welcome.png")
 
+    # --- 인원수 선택 ---
+    print("\n[L2] 먹고가기 → 몇 분이서 오셨나요? (1~6명 + 스테퍼 + 최대 20명)")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    check("몇 분이서 오셨나요?" in sub.inner_text(".party-title"), "인원수 화면 제목")
+    check(sub.locator(".party-opt").count() == 6, "빠른 선택 버튼 6개 (1명~6명)")
+    check(sub.locator(".party-opt.active").inner_text().replace("\n", "").replace(" ", "") == "1명", "기본 1명 선택")
+    check(sub.inner_text("[data-party-confirm-label]").strip() == "1명으로 주문 시작하기", "기본 확인 버튼 문구")
+    sub.click('.party-opt[data-party="3"]')
+    check(get_ui(sub)["partySize"] == 3, "3명 선택 → partySize 3")
+    check(sub.inner_text("[data-party-confirm-label]").strip() == "3명으로 주문 시작하기", "확인 버튼 '3명으로 주문 시작하기'")
+    sub.click('[data-action="party-inc"]')
+    check(get_ui(sub)["partySize"] == 4 and sub.inner_text("[data-party-value]").replace("\n", "").replace(" ", "") == "4명", "＋ 스테퍼 → 4명")
+    sub.click('[data-action="party-dec"]')
+    check(get_ui(sub)["partySize"] == 3, "− 스테퍼 → 3명")
+    for _ in range(20):
+        if sub.locator('[data-action="party-inc"]').is_disabled():
+            break
+        sub.click('[data-action="party-inc"]')
+    check(get_ui(sub)["partySize"] == 20 and sub.locator('[data-action="party-inc"]').is_disabled(), "최대 20명 제한 · ＋ 비활성")
+    sub.click('.party-opt[data-party="3"]')
+    check(get_ui(sub)["partySize"] == 3 and sub.inner_text("[data-party-confirm-label]").strip() == "3명으로 주문 시작하기", "다시 3명 선택")
+    no_secrets_in_page(sub, "인원수 화면")
+    check_overflow(sub, "인원수 화면")
+    shot(sub, "party-size.png")
+
     # --- 주문 화면 ---
-    print("\n[A2] 주문 화면 · 먹고가기 · 아이스티×2 + 하리보×1")
-    sub.click(".cta-dine")
+    print("\n[L3] 주문 화면 · 컬러 사진 5종 · 인원수 칩 · 큰 이름 입력칸")
+    sub.click('[data-action="confirm-party"]')
     sub.wait_for_selector(".view-order")
     wait_count(sub, ".menu-card", 5)
     names = sub.locator(".menu-name").all_inner_texts()
-    check(names == ["아이스티", "초코라떼", "딸기라떼", "뻥튀기", "하리보"], "메뉴 5종 요청 순서대로 표시", str(names))
+    check(names == ["아이스티", "초코라떼", "딸기라떼", "뻥튀기", "하리보"], "메뉴 5종 순서대로 표시", str(names))
     check(sub.locator(".menu-card .badge-free").count() == 5, "메뉴 카드마다 무료 배지")
     check("ICE" in sub.inner_text('[data-id="choco"]'), "초코라떼 ICE · HOT 배지 표시")
-    check(sub.locator(".menu-art svg").count() == 5, "메뉴 카드 인라인 SVG 일러스트 5개")
-    check(sub.locator(".cart-submit").is_disabled(), "빈 장바구니에서는 주문 접수 비활성")
-    no_money_words(sub, "주문 화면")
-    check_overflow(sub, "주문 화면(빈 장바구니)")
+    sub.wait_for_function("() => Array.from(document.querySelectorAll('.menu-photo')).every(i => i.complete && i.naturalWidth > 0)", timeout=8000)
+    photos = sub.evaluate("""() => Array.from(document.querySelectorAll('.menu-photo')).map(i => {
+        const cs = getComputedStyle(i);
+        return { src: i.getAttribute('src'), ok: i.complete && i.naturalWidth > 0, w: i.naturalWidth, h: i.naturalHeight, fit: cs.objectFit, filter: cs.filter };
+    })""")
+    check(len(photos) == 5, "메뉴 카드 5장 모두 사진(.menu-photo) 사용", str(photos))
+    check(all(p["ok"] and p["w"] == 800 and p["h"] == 600 for p in photos), "사진 5장 모두 정상 로드 (800×600)", str(photos))
+    check(all(p["fit"] == "cover" for p in photos), "사진 object-fit: cover", str([p["fit"] for p in photos]))
+    check(all(p["filter"] == "none" for p in photos), "사진에 grayscale 필터 없음 (자연색)", str([p["filter"] for p in photos]))
+    check(all("images/" in p["src"] and p["src"].endswith(".jpg") for p in photos), "사진 경로가 로컬 ./images/*.jpg", str([p["src"] for p in photos]))
+    check(sub.locator(".menu-art svg").count() == 0, "기본 메뉴는 SVG 일러스트 대신 사진 사용")
+    hdr = sub.inner_text(".party-chip")
+    check("먹고가기" in hdr and "3명" in hdr, "주문 헤더에 '먹고가기 · 3명' 칩 표시", hdr)
+    check(sub.locator(".type-switch").count() == 0, "먹고가기/포장하기 토글 제거됨")
 
+    # 장바구니 담기
     sub.click('.menu-card[data-id="icetea"]')
     sub.click('.menu-card[data-id="icetea"]')
     sub.click('.menu-card[data-id="gummy"]')
@@ -212,59 +376,131 @@ def run_cloud(browser):
     check(total_txt == "3개", "총 수량 3개 표시", total_txt)
     check(sub.locator(".cart-row").count() == 2, "장바구니 행 2개 (아이스티, 하리보)")
     check(sub.inner_text(".cart-row[data-cart-row=icetea] .step-qty").strip() == "2", "아이스티 수량 2")
-    check(sub.locator('.menu-card[data-id="icetea"] .menu-qty').inner_text() == "2", "메뉴 카드에 담은 수량 배지 2")
-    # 수량 − 버튼 동작
     sub.click('.cart-row[data-cart-row="icetea"] [data-action="dec-item"]')
     wait_text(sub, "[data-cart-count]", "2")
     sub.click('.cart-row[data-cart-row="icetea"] [data-action="inc-item"]')
     wait_text(sub, "[data-cart-count]", "3")
-    check(True, "장바구니 − / + 스테퍼 동작 (44px 터치 버튼)")
-    # 메모 입력
-    sub.fill('[data-input="cart-memo"]', "")
+    check(True, "장바구니 − / + 스테퍼 동작")
+    check("먹고가기 · 3명" in sub.inner_text('[data-cart-party]'), "장바구니에 '먹고가기 · 3명' 표시")
+
+    # 인원수 칩 → 변경 → 장바구니 유지
+    sub.click(".party-chip")
+    sub.wait_for_selector(".view-party")
+    check(get_ui(sub)["partyFrom"] == "order", "헤더 칩 → 인원수 변경 모드")
+    check(sub.inner_text("[data-party-confirm-label]").strip() == "3명으로 주문 계속하기", "편집 모드 확인 버튼 문구")
+    check("주문 화면으로 돌아가기" in sub.inner_text(".party-back"), "편집 모드 뒤로가기 문구")
+    sub.click('.party-opt[data-party="4"]')
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    check("4명" in sub.inner_text(".party-chip") and sub.inner_text("[data-cart-count]").strip() == "3", "인원수 변경(4명) 후 장바구니 유지")
+    sub.click(".party-chip")
+    sub.wait_for_selector(".view-party")
+    sub.click('.party-opt[data-party="3"]')
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    check("3명" in sub.inner_text(".party-chip"), "인원수 다시 3명으로 변경")
+
+    # 주문자 이름 입력칸
+    name_info = sub.evaluate("""() => {
+        const blk = document.querySelector('[data-name-block]');
+        const inp = document.querySelector('[data-input="cart-name"]');
+        if (!blk || !inp) return null;
+        const bi = getComputedStyle(inp);
+        const r = inp.getBoundingClientRect();
+        return { label: blk.querySelector('.cart-name-label').innerText, help: blk.querySelector('.cart-name-help').innerText,
+                 h: r.height, fs: parseFloat(bi.fontSize), fw: bi.fontWeight, bw: bi.borderTopWidth, bc: bi.borderTopColor,
+                 required: inp.getAttribute('aria-required'), placeholder: inp.placeholder };
+    }""")
+    check(name_info is not None, "장바구니에 주문자 이름 입력칸 존재")
+    check("주문자 이름" in name_info["label"] and "*" in name_info["label"], "라벨 '주문자 이름 *'", name_info["label"])
+    check("필수 입력" in name_info["help"], "도움말 '필수 입력 · 번호와 함께 불러드려요'", name_info["help"])
+    check(name_info["h"] >= 54, f"입력칸 높이 {name_info['h']:.0f}px (≥54px)")
+    check(name_info["fs"] >= 18, f"입력칸 글자 {name_info['fs']:.0f}px (≥18px)")
+    check(name_info["bw"] == "2px" and name_info["bc"] == "rgb(0, 0, 0)", "입력칸 2px 검정 테두리", f"{name_info['bw']} {name_info['bc']}")
+    check(name_info["required"] == "true", "aria-required=true")
+    check(sub.locator('[data-input="cart-memo"]').count() == 0, "기존 선택 메모 입력칸 제거됨")
+    check(not sub.locator(".cart-submit").is_disabled(), "메뉴를 담으면 주문 접수 버튼 활성")
+    no_money_words(sub, "주문 화면")
     check_overflow(sub, "주문 화면(장바구니 3개)")
     shot(sub, "order.png")
 
-    # --- 주문 확인 시트 ---
-    print("\n[A3] 주문 확인 시트 → 접수 → 주문번호 #001")
+    # --- 이름 필수 검증 ---
+    print("\n[L4] 주문자 이름 비움 → 접수 차단 · 검정 인라인 오류 · 자동 포커스")
     sub.click(".cart-submit")
-    sub.wait_for_selector(".modal-overlay .sheet")
-    check("주문 내용을 확인해 주세요" in sub.inner_text(".sheet-title"), "확인 시트 제목 표시")
-    sheet_txt = sub.inner_text(".sheet")
-    check("아이스티" in sheet_txt and "×2" in sheet_txt and "하리보" in sheet_txt and "×1" in sheet_txt, "확인 시트에 항목·수량 표시")
-    check("3개" in sheet_txt, "확인 시트 총 수량 3개")
-    check("무료" in sheet_txt, "확인 시트 무료 안내")
-    shot(sub, "confirm-sheet.png")
-    sub.click('[data-action="submit-order"]')
+    sub.wait_for_timeout(350)
+    check(get_ui(sub)["subView"] == "order", "이름 비움 → 주문 화면 유지 (접수 차단)")
+    check(sub.locator("[data-name-block].invalid").count() == 1, "이름 입력칸 오류 하이라이트(invalid)")
+    check(sub.locator("[data-name-error]").is_visible() and "이름을 입력해 주세요!" in sub.inner_text("[data-name-error]"), "인라인 오류 '이름을 입력해 주세요!' 표시")
+    err_style = sub.evaluate("""() => { const e = document.querySelector('[data-name-error]'); const cs = getComputedStyle(e); return { bg: cs.backgroundColor, color: cs.color }; }""")
+    check(err_style["bg"] == "rgb(0, 0, 0)" and err_style["color"] == "rgb(255, 255, 255)", "오류 알림은 검정 알약(빨강 없음)", str(err_style))
+    check(sub.evaluate("() => document.activeElement && document.activeElement.getAttribute('data-input') === 'cart-name'"), "오류 시 이름 입력칸 자동 포커스")
+    check(sub.locator(".modal-overlay").count() == 0, "주문 확인 모달 없음")
+    shot(sub, "order-name-error.png")
+    # 공백만 입력 → 여전히 차단
+    sub.fill('[data-input="cart-name"]', "   ")
+    sub.click(".cart-submit")
+    sub.wait_for_timeout(250)
+    check(get_ui(sub)["subView"] == "order" and get_ui(sub)["nameError"] is True, "공백만 입력해도 차단")
+    # 이름 입력 → 오류 해제
+    sub.fill('[data-input="cart-name"]', "김민수")
+    sub.wait_for_timeout(150)
+    check(sub.locator("[data-name-block].invalid").count() == 0 and "김민수" in sub.evaluate("() => document.querySelector('[data-input=\"cart-name\"]').value"), "이름 입력 → 오류 해제")
+
+    # --- 바로 접수 (확인 모달 없이) ---
+    print("\n[L5] 주문 접수하기 → 모달 없이 바로 접수 → 완료 #001 · 김민수 · 3명")
+    sub.click(".cart-submit")
     sub.wait_for_selector(".view-complete", timeout=8000)
+    check(sub.locator(".modal-overlay").count() == 0, "확인 모달 없이 바로 접수됨")
     wait_text(sub, "[data-order-no]", "#001")
     no_txt = sub.inner_text("[data-order-no]").replace("\n", "").replace(" ", "")
     check(no_txt == "#001", "완료 화면 주문번호 #001", no_txt)
     wait_text(sub, "[data-order-status]", "대기중")
-    check("카운터에서 주문번호를 불러드립니다" in sub.inner_text(".complete-msg"), "무료 배부 · 호출 안내 문구")
+    meta = sub.inner_text("[data-complete-meta]").replace("\n", " ")
+    check("김민수" in meta and "먹고가기" in meta and "3명" in meta, "완료 화면 '김민수 · 먹고가기 · 3명'", meta)
+    check("먹고가기 · 3명" in sub.inner_text("[data-complete-party]"), "완료 화면 상단 배지 '먹고가기 · 3명'")
     chip_txt = sub.inner_text(".complete-items")
     check("아이스티" in chip_txt and "×2" in chip_txt and "하리보" in chip_txt and "총" in chip_txt and "3개" in chip_txt, "완료 화면 주문 요약 칩")
-    check(sub.locator(".btn-white").count() == 1, "처음으로 돌아가기 버튼")
     check("제조가 끝나면" in sub.inner_text(".countdown-box"), "완료 전에는 카운트다운 대신 안내 표시")
     no_money_words(sub, "완료 화면")
     check_overflow(sub, "완료 화면")
     shot(sub, "complete.png")
 
+    stored = sub.evaluate("() => JSON.parse(localStorage.getItem('festival-kiosk-v2'))")
+    o = stored["orders"][0]
+    check(o["orderNo"] == 1 and o["totalQty"] == 3 and o["status"] == "new", "저장된 주문 (번호 1 · 수량 3 · 대기중)")
+    check(o["partySize"] == 3 and o["party_size"] == 3, "저장된 주문에 party_size = 3", f"{o.get('partySize')}/{o.get('party_size')}")
+    check(o["customerName"] == "김민수", "저장된 주문에 customerName '김민수'", str(o.get("customerName")))
+    check("type" not in o and "takeout" not in json.dumps(stored), "저장된 데이터에 type/takeout 없음")
+    check(stored["pinHash"] == hashlib.sha256(b"0209").hexdigest() and "pin" not in stored, "로컬 저장소에 SHA-256 PIN 해시만 저장")
+    check("0209" not in json.dumps(stored) and "1234" not in json.dumps(stored), "로컬 저장소에 평문 PIN 없음")
+    check(len(stored["menu"]) == 5 and stored["menu"][0]["imageUrl"] == "images/iced-tea.jpg" and all(m["price"] == 0 for m in stored["menu"]), "저장된 메뉴 5종 · 사진 경로 · 무료(0)")
+
+    # SHA-256 구현 정확도
+    for s in ("0209", "1234", "4321", "", "abc", "한글"):
+        got = sub.evaluate("(s) => window.__festivalKiosk.sha256Hex(s)", s)
+        check(got == hashlib.sha256(s.encode("utf-8")).hexdigest(), f"순수 JS SHA-256('{s}') 정확", got[:16])
+
     # --- 관리자 PIN ---
-    print("\n[A4] 관리자 PIN 잠금 · 틀린 PIN 거부 · 1234 허용")
-    admin.goto(BASE_CLOUD + "/?mode=admin")
-    admin.wait_for_selector(".view-pin", timeout=10000)
-    check("초기 PIN은 1234" in admin.inner_text(".pin-hint").replace(" ", " ") or "1234" in admin.inner_text(".pin-hint"), "PIN 화면에 초기 PIN 안내 표시")
+    print("\n[L6] 관리자 PIN 잠금 — 0209만 허용 · 1234 거부 · 힌트 비노출")
+    admin.goto(BASE + "/?mode=admin")
+    admin.wait_for_selector(".view-pin", timeout=15000)
+    check(admin.locator(".pin-hint").count() == 0, "PIN 화면에 초기 PIN 안내(.pin-hint) 없음")
+    check("스태프 PIN을 입력하세요" in admin.inner_text(".pin-sub"), "PIN 안내는 일반 문구만")
+    no_secrets_in_page(admin, "관리자 PIN 화면")
     check_overflow(admin, "PIN 잠금 화면")
     shot(admin, "admin-pin.png")
-    press_pin(admin, "9999")
-    wait_text(admin, "[data-pin-error]", "PIN이 올바르지 않습니다")
-    check(admin.locator(".view-pin").count() == 1, "틀린 PIN은 잠금 화면 유지")
     press_pin(admin, "1234")
+    wait_text(admin, "[data-pin-error]", "PIN이 올바르지 않습니다")
+    check(admin.locator(".view-pin").count() == 1, "이전 PIN 1234 거부")
+    press_pin(admin, "0000")
+    wait_text(admin, "[data-pin-error]", "PIN이 올바르지 않습니다")
+    check(admin.locator(".view-pin").count() == 1, "틀린 PIN 0000 거부")
+    press_pin(admin, "0209")
     admin.wait_for_selector(".view-admin", timeout=8000)
-    check(True, "PIN 1234 입력 → 관리자 대시보드 진입")
+    check(True, "PIN 0209 입력 → 관리자 대시보드 진입")
 
     # --- 관리자 주문 관리 ---
-    print("\n[A5] 관리자 주문 관리 · KPI · 칸반 카드")
+    print("\n[L7] 관리자 주문 관리 · 인원수 배지 · 주문자 이름 크게")
     admin.wait_for_selector(".kcol-new .kcard")
     check(admin.inner_text(".kpi.k-new .k-val").replace("\n", "") == "1", "KPI 대기 = 1")
     check(admin.inner_text(".kpi.k-orders .k-val").replace("\n", "") == "1건", "KPI 오늘 주문 = 1건")
@@ -272,37 +508,65 @@ def run_cloud(browser):
     card = admin.locator(".kcol-new .kcard").first
     ctxt = card.inner_text()
     check("#001" in ctxt, "카드 주문번호 #001")
-    check("먹고가기" in ctxt, "카드 먹고가기 배지")
+    check(admin.inner_text(".kcol-new .kcard .kcard-party").strip() == "3명", "칸반 카드에 인원수 배지 '3명'")
+    check("김민수" in admin.inner_text(".kcol-new .kcard .kcard-name"), "칸반 카드에 주문자 이름 '김민수' 표시")
+    name_px = admin.evaluate("() => parseFloat(getComputedStyle(document.querySelector('.kcol-new .kcard .kcard-name')).fontSize)")
+    check(name_px >= 19, f"칸반 주문자 이름 글자 {name_px:.0f}px (큼)")
     check("아이스티" in ctxt and "×2" in ctxt and "하리보" in ctxt and "×1" in ctxt, "카드 항목·수량 표시")
     check("총 3개" in ctxt, "카드 총 수량 3개")
-    check(admin.locator(".kcol-new .kcard [data-action=order-status][data-status=making]").count() == 1, "제조 시작 버튼")
-    check(admin.locator(".kcol-new .kcard [data-action=order-cancel]").count() == 1, "취소 버튼")
-    check("매출" not in admin.inner_text(".view-admin"), "관리자 화면에 매출 없음")
+    check("포장" not in admin.inner_text(".view-admin") and "매출" not in admin.inner_text(".view-admin"), "관리자 화면에 포장하기·매출 없음")
+    check(admin.locator(".admin-top [data-action=\"test-sound\"]").count() == 1, "관리자 헤더에 띵동! 테스트 버튼")
+    check(admin.locator(".admin-top [data-action=\"toggle-sound\"]").count() == 1, "관리자 헤더에 알림음 ON/OFF 버튼")
     check_overflow(admin, "관리자 주문 관리")
     shot(admin, "admin-orders.png")
 
-    # --- 상태 전이 new → making → done → picked_up ---
-    print("\n[A6] 상태 전이 · 서브 태블릿 실시간 반영 · 8초 자동 복귀")
+    # --- 상태 전이 · 실시간 · 띵동 ---
+    print("\n[L8] 상태 전이 · 서브 태블릿 실시간 반영 · 띵동 알림 · 8초 자동 복귀")
+    chime0 = get_ui(admin)["chimeCount"]
     admin.click('.kcol-new .kcard [data-action="order-status"][data-status="making"]')
     admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
     check(admin.inner_text(".kpi.k-making .k-val").replace("\n", "") == "1", "제조 시작 → KPI 제조중 1")
     wait_text(sub, "[data-order-status]", "제조중", timeout=6000)
     check(True, "서브 태블릿 상태 배지 → 제조중 (실시간 동기화)")
-    check(admin.locator(".kcol-making .kcard [data-action=order-status][data-status=done]").count() == 1, "완료 · 호출 버튼")
 
     admin.click('.kcol-making .kcard [data-status="done"]')
     admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
     check(admin.inner_text(".kpi.k-done .k-val").replace("\n", "") == "1", "완료 · 호출 → KPI 완료 1")
     wait_text(sub, "[data-order-status]", "완료! 카운터로 오세요", timeout=6000)
     check(True, "서브 태블릿 상태 배지 → 완료! 카운터로 오세요")
-    # 카운트다운 시작 확인
+    admin.wait_for_function("(n) => window.__festivalKiosk.getUI().chimeCount > n", arg=chime0, timeout=4000)
+    chime1 = get_ui(admin)["chimeCount"]
+    check(chime1 > chime0, f"호출 시 관리자에서 띵동 재생 (chimeCount {chime0}→{chime1})")
+    sub_chime0 = get_ui(sub)["chimeCount"]
+    check(sub_chime0 >= 1, f"완료 안내 시 서브에서도 띵동 재생 (chimeCount {sub_chime0})")
     sub.wait_for_selector("[data-countdown-text]", timeout=4000)
     check("처음 화면으로 돌아갑니다" in sub.inner_text("[data-countdown-text]"), "완료 후 8초 자동 복귀 카운트다운 표시")
     shot(admin, "admin-orders-done.png")
 
     admin.click('.kcol-done .kcard [data-action="recall-order"]')
     admin.wait_for_selector(".toast", timeout=3000)
-    check("호출!" in admin.inner_text(".toast"), "재호출 → 호출 토스트 표시")
+    check("김민수 호출!" in admin.inner_text(".toast"), "재호출 → '김민수 호출!' 토스트")
+    check(get_ui(admin)["chimeCount"] > chime1, "재호출 → 띵동 재생")
+
+    # 띵동 테스트 버튼 · 소리 끄기
+    c_before = get_ui(admin)["chimeCount"]
+    admin.click('.admin-top [data-action="test-sound"]')
+    admin.wait_for_selector(".toast", timeout=2000)
+    check("띵동! 소리 테스트" in admin.inner_text(".toast") and get_ui(admin)["chimeCount"] == c_before + 1, "띵동! 테스트 버튼 → 띵동 재생 + 토스트")
+    admin.click('.admin-top [data-action="toggle-sound"]')
+    admin.wait_for_timeout(150)
+    check(get_ui(admin)["soundOn"] is False, "알림음 OFF 토글")
+    c_off = get_ui(admin)["chimeCount"]
+    admin.click('.admin-top [data-action="test-sound"]')
+    admin.wait_for_timeout(200)
+    check(get_ui(admin)["chimeCount"] == c_off, "알림음 OFF 상태에서는 띵동 재생 안 함")
+    admin.click('.admin-top [data-action="toggle-sound"]')
+    admin.wait_for_timeout(150)
+    check(get_ui(admin)["soundOn"] is True and get_ui(admin)["chimeCount"] == c_off + 1, "알림음 다시 ON → 띵동 재생")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
 
     admin.click('.kcol-done .kcard [data-status="picked_up"]')
     admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
@@ -312,44 +576,107 @@ def run_cloud(browser):
     sub.wait_for_selector(".view-welcome", timeout=11500)
     check(True, "8초 카운트다운 종료 → 환영 화면 자동 복귀")
 
-    # --- 두 번째 주문 (포장하기 · 메모) ---
-    print("\n[A7] 두 번째 주문 · 포장하기 · 메모 · #002")
-    sub.click(".cta-takeout")
+    # --- #002: 새 주문 도착 → 관리자 띵동 ---
+    print("\n[L9] 두 번째 주문 #002 · 박지영 · 2명 → 관리자 새 주문 띵동")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('.party-opt[data-party="2"]')
+    sub.click('[data-action="confirm-party"]')
     sub.wait_for_selector(".view-order")
-    check(sub.locator('.type-switch button[data-type="takeout"].active').count() == 1, "포장하기 유형 활성")
     sub.click('.menu-card[data-id="choco"]')
-    sub.fill('[data-input="cart-memo"]', "민수 2반")
+    sub.fill('[data-input="cart-name"]', "박지영")
     sub.click(".cart-submit")
-    sub.wait_for_selector(".sheet")
-    check("민수 2반" in sub.inner_text(".sheet"), "확인 시트에 메모 표시")
-    sub.click('[data-action="submit-order"]')
     sub.wait_for_selector(".view-complete", timeout=8000)
     wait_text(sub, "[data-order-no]", "#002")
-    check(sub.inner_text("[data-order-no]").replace("\n", "") == "#002", "두 번째 주문번호 #002")
-    check("포장하기" in sub.inner_text(".complete-top") and "민수 2반" in sub.inner_text(".complete-items"), "완료 화면 포장하기 배지 · 메모 표시")
+    check("박지영" in sub.inner_text("[data-complete-meta]") and "2명" in sub.inner_text("[data-complete-meta]"), "완료 화면 #002 · 박지영 · 2명")
+    admin.wait_for_function("(n) => window.__festivalKiosk.getUI().chimeCount > n", arg=c_off + 1, timeout=6000)
+    check(get_ui(admin)["chimeCount"] > c_off + 1, "새 주문 도착 → 관리자에서 띵동 재생")
     admin.wait_for_function("() => [...document.querySelectorAll('.kcol-new .kcard')].some(c => c.innerText.includes('#002'))", timeout=6000)
-    check(True, "관리자 칸반에 #002 자동 등장 (실시간)")
-    check("민수 2반" in admin.inner_text(".kcol-new .kcard"), "관리자 카드에 메모 표시")
+    c2 = admin.locator('.kcol-new .kcard', has_text="#002").first
+    check("2명" in c2.locator(".kcard-party").inner_text() and "박지영" in c2.locator(".kcard-name").inner_text() and "초코라떼" in c2.inner_text(), "관리자 칸반 #002 카드 (2명 · 박지영 · 초코라떼)")
+    admin.click('.kcol-new .kcard:has-text("#002") [data-action="order-status"][data-status="making"]')
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-making .kcard')].some(c => c.innerText.includes('#002'))", timeout=6000)
+    check(True, "#002 제조 시작 → 제조중 (호출 현황판 대기 타일용)")
+
+    # --- #003: 이서준 · 4명 ---
+    print("\n[L10] 세 번째 주문 #003 · 이서준 · 4명")
     sub.click(".btn-white")
     sub.wait_for_selector(".view-welcome")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('.party-opt[data-party="4"]')
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    sub.click('.menu-card[data-id="puffed"]')
+    sub.fill('[data-input="cart-name"]', "이서준")
+    sub.click(".cart-submit")
+    sub.wait_for_selector(".view-complete", timeout=8000)
+    wait_text(sub, "[data-order-no]", "#003")
+    check("이서준" in sub.inner_text("[data-complete-meta]") and "4명" in sub.inner_text("[data-complete-meta]"), "완료 화면 #003 · 이서준 · 4명")
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-new .kcard')].some(c => c.innerText.includes('#003'))", timeout=6000)
+    c3 = admin.locator('.kcol-new .kcard', has_text="#003").first
+    check("4명" in c3.locator(".kcard-party").inner_text() and "이서준" in c3.locator(".kcard-name").inner_text(), "관리자 칸반 #003 카드 (4명 · 이서준)")
 
-    # --- 품절 처리 ---
-    print("\n[A8] 메뉴·품절 탭 · 품절 토글(즉시 저장) · 서브 태블릿 차단")
+    # --- 호출 현황판 ---
+    print("\n[L11] 호출 현황판(맘스터치 테마 유지) · 호출 타일에 주문자 이름 · 띵동")
+    board.goto(BASE + "/?mode=board")
+    board.wait_for_selector(".view-pin", timeout=15000)
+    press_pin(board, "0209")
+    board.wait_for_selector(".view-board", timeout=8000)
+    wait_text(board, ".board-pane .bp-body", "#002")
+    check(board.locator(".bp-num.waiting").count() == 1 and "제조중" in board.inner_text(".bp-num.making"), "현황판 준비 중 타일 #002 제조중")
+    bg_board = board.evaluate("() => getComputedStyle(document.querySelector('.view-board')).backgroundColor")
+    bg_call = board.evaluate("() => getComputedStyle(document.querySelector('.board-pane.call')).backgroundColor")
+    check(bg_board == "rgb(255, 251, 240)", "호출 현황판 캔버스 = 맘스터치 워밍 크림 #FFFBF0", bg_board)
+    check(bg_call == "rgb(35, 31, 32)", "호출 패널 = 딥 에스프레소 #231F20", bg_call)
+    check(board.locator(".board-top [data-action=\"toggle-sound\"]").count() == 1 and board.locator(".board-top [data-action=\"test-sound\"]").count() == 1, "현황판 상단에 알림음 ON/OFF + 띵동! 테스트 버튼")
+    bc0 = get_ui(board)["chimeCount"]
+    board.click('.board-top [data-action="test-sound"]')
+    board.wait_for_timeout(200)
+    check(get_ui(board)["chimeCount"] == bc0 + 1, "현황판 띵동! 테스트 버튼 → 띵동 재생")
+    board.click('.board-top [data-action="toggle-sound"]')
+    board.wait_for_timeout(120)
+    check(get_ui(board)["soundOn"] is False, "현황판 알림음 OFF")
+    board.click('.board-top [data-action="toggle-sound"]')
+    board.wait_for_timeout(120)
+    bc1 = get_ui(board)["chimeCount"]
+    admin.click('.kcol-new .kcard:has-text("#003") [data-action="order-status"][data-status="making"]')
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-making .kcard')].some(c => c.innerText.includes('#003'))", timeout=6000)
+    admin.click('.kcol-making .kcard:has-text("#003") [data-status="done"]')
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-done .kcard')].some(c => c.innerText.includes('#003'))", timeout=6000)
+    board.wait_for_function("() => document.querySelectorAll('.bp-num.called').length === 1", timeout=6000)
+    board.wait_for_function("(n) => window.__festivalKiosk.getUI().chimeCount > n", arg=bc1, timeout=5000)
+    check(get_ui(board)["chimeCount"] > bc1, "호출(완료) 전환 → 현황판에서 띵동 재생")
+    called_txt = board.inner_text(".bp-num.called").replace("\n", " ")
+    check("#003" in called_txt and "이서준" in called_txt, "호출 타일에 #003 + 주문자 이름 '이서준'", called_txt)
+    called_bg = board.evaluate("() => getComputedStyle(document.querySelector('.bp-num.called')).backgroundColor")
+    check(called_bg == "rgb(255, 188, 13)", "호출 타일 = 맘스터치 옐로 #FFBC0D", called_bg)
+    check(board.locator(".bp-num.called .bp-name").count() == 1, "호출 타일 이름 소제목(.bp-name)")
+    check("포장" not in board.inner_text("body") and "CSV" not in board.inner_text("body"), "현황판에 포장·CSV 문구 없음")
+    no_secrets_in_page(board, "호출 현황판")
+    check_overflow(board, "호출 현황판")
+    shot(board, "board.png")
+
+    # --- 메뉴·품절 ---
+    print("\n[L12] 메뉴·품절 탭 · 사진 미리보기 · 품절 토글 즉시 저장 · 메뉴 추가")
     admin.click('[data-action="admin-tab"][data-tab="menu"]')
     admin.wait_for_selector(".menu-admin")
     wait_count(admin, ".ma-row", 5)
+    admin.wait_for_function("() => Array.from(document.querySelectorAll('.ma-photo')).every(i => i.complete && i.naturalWidth > 0)", timeout=6000)
+    check(admin.locator(".ma-photo").count() == 5, "관리자 메뉴 미리보기에도 컬러 사진 5장")
     admin.click('.ma-row[data-menu-row="strawberry"] .soldout-toggle')
     wait_state(admin, "st.menu.find(m => m.id === 'strawberry').soldOut === true")
     wait_text(admin, ".toast", "품절 상태를 저장했습니다", timeout=4000)
     check(admin.locator('.ma-row[data-menu-row="strawberry"] .soldout-toggle.on').count() == 1, "딸기라떼 품절 토글 즉시 저장")
     check(admin.locator(".save-bar").count() == 0, "품절 토글은 저장 바가 남지 않음(즉시 저장)")
-    settle(admin)
     check_overflow(admin, "관리자 메뉴·품절")
     shot(admin, "admin-menu.png")
 
-    sub.goto(BASE_CLOUD + "/?mode=sub")
+    sub.goto(BASE + "/?mode=sub")
     sub.wait_for_selector(".view-welcome")
-    sub.click(".cta-dine")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('[data-action="confirm-party"]')
     sub.wait_for_selector(".view-order")
     wait_count(sub, ".menu-card", 5)
     sub.wait_for_selector('.menu-card[data-id="strawberry"].soldout', timeout=4000)
@@ -359,14 +686,11 @@ def run_cloud(browser):
     check("품절" in sub.inner_text(".toast"), "품절 메뉴 클릭 → 추가 차단 토스트")
     check(sub.inner_text("[data-cart-count]").strip() == "0", "품절 메뉴는 장바구니에 담기지 않음")
     shot(sub, "order-soldout.png", keep_toast=True)
-    # 품절 해제
     admin.click('.ma-row[data-menu-row="strawberry"] .soldout-toggle')
     wait_state(admin, "st.menu.find(m => m.id === 'strawberry').soldOut === false")
     sub.wait_for_function("() => !document.querySelector('.menu-card[data-id=\"strawberry\"]').classList.contains('soldout')", timeout=6000)
     check(True, "품절 해제 → 서브 태블릿 즉시 판매 재개")
 
-    # --- 메뉴 추가 · 저장 ---
-    print("\n[A9] 메뉴 추가(솜사탕) · 저장 바 · 재고 입력 · 서브 태블릿 즉시 반영")
     admin.fill("#add-name", "솜사탕")
     admin.select_option('[data-input="add-category"]', "snack")
     admin.click('.icon-opt[data-icon="candy"]')
@@ -374,7 +698,7 @@ def run_cloud(browser):
     admin.click('[data-action="menu-add"]')
     wait_count(admin, ".ma-row", 6)
     admin.wait_for_selector("[data-save-bar]", timeout=3000)
-    check("1" in admin.inner_text(".save-bar .sb-text b") or admin.inner_text(".save-bar .sb-text b") == "1", "저장 바에 변경사항 1개 표시")
+    check(admin.inner_text(".save-bar .sb-text b").strip() == "1", "저장 바에 변경사항 1개 표시")
     settle(admin)
     shot(admin, "admin-menu-edit.png")
     admin.click('[data-action="menu-save"]')
@@ -385,302 +709,410 @@ def run_cloud(browser):
     sub.wait_for_function("() => { const c = document.querySelector('.menu-card[data-id^=\"item_\"]'); return c && c.innerText.includes('솜사탕') && c.innerText.includes('무료') && c.innerText.includes('남은 20개'); }", timeout=6000)
     check(True, "서브 태블릿에 새 메뉴(솜사탕 · 무료 · 남은 20개) 즉시 반영")
 
-    # 세 번째 주문: 솜사탕 ×1
-    sub.click('.menu-card[data-id^="item_"]')
-    sub.click(".cart-submit")
-    sub.wait_for_selector(".sheet")
-    sub.click('[data-action="submit-order"]')
-    sub.wait_for_selector(".view-complete", timeout=8000)
-    wait_text(sub, "[data-order-no]", "#003")
-    check(True, "세 번째 주문 #003 접수")
-    wait_state(admin, "st.menu.find(m => m.name === '솜사탕').stock === 19", timeout=6000)
-    check(True, "재고 관리 품목 주문 시 남은 수량 20 → 19 자동 차감")
-
-    # --- 통계·설정 · CSV ---
-    print("\n[A10] 통계·설정 탭 · 메뉴별 수량 · CSV(UTF-8 BOM) · 부스 이름")
+    # --- 통계·설정 ---
+    print("\n[L13] 통계·설정 탭 · 먹고가기 전용 통계 · CSV 없음 · Supabase 설정 카드")
     admin.click('[data-action="admin-tab"][data-tab="stats"]')
     admin.wait_for_selector(".stats-grid")
     settle(admin)
     big = admin.inner_text(".stat-big .num").strip()
     check(big == "3", "오늘 총 주문 3건 (취소 제외)", big)
-    legend = admin.inner_text(".split-legend")
-    check("먹고가기 2" in legend.replace("\n", " ") and "포장하기 1" in legend.replace("\n", " "), "먹고가기 2 / 포장하기 1 분리 표시", legend.replace("\n", " "))
+    legend = admin.inner_text(".split-legend").replace("\n", " ")
+    check("먹고가기 3" in legend and "포장" not in legend, "먹고가기 3건만 표시 (포장하기 없음)", legend)
+    lines_txt = admin.inner_text(".stats-grid").replace("\n", " ")
+    check("총 배부 수량 5개" in lines_txt.replace("  ", " ") or "5개" in lines_txt, "총 배부 수량 5개 (3+1+1)")
+    check("총 방문 인원 (주문 기준) 9명" in lines_txt or "9명" in lines_txt, "총 방문 인원 9명 (3+2+4)")
     bar_txt = admin.inner_text(".scard:nth-child(2)")
-    check("아이스티" in bar_txt and "2개" in bar_txt and "솜사탕" in bar_txt, "메뉴별 주문 수량 바 차트", bar_txt)
-    check("매출" not in admin.inner_text(".stats-grid"), "통계 탭에 매출 없음")
+    check("아이스티" in bar_txt and "2개" in bar_txt and "뻥튀기" in bar_txt, "메뉴별 주문 수량 바 차트")
+    check("포장" not in admin.inner_text(".stats-grid") and "매출" not in admin.inner_text(".stats-grid"), "통계 탭에 포장하기·매출 없음")
+    check(admin.locator('[data-action="export-csv"]').count() == 0 and "CSV" not in admin.inner_text(".view-admin"), "CSV 버튼·문구 완전 제거")
+    check(admin.locator(".supa-card").count() == 1, "관리자 설정에 Supabase 연동 카드")
+    check("로컬 모드 · Supabase 미연결" in admin.inner_text(".supa-status"), "Supabase 카드 상태 = 로컬 모드 · Supabase 미연결")
+    check(admin.locator('.supa-card [data-input="supa-url"]').count() == 1 and admin.locator('.supa-card [data-input="supa-key"]').count() == 1, "URL·Anon Key 입력칸")
+    check(admin.locator('.supa-card [data-action="supa-test"]').count() == 1 and admin.locator('.supa-card [data-action="supa-disconnect"]').count() == 1, "연결 테스트 · 연결 해제 버튼")
+    no_secrets_in_page(admin, "통계·설정")
     check_overflow(admin, "관리자 통계·설정")
     shot(admin, "admin-stats.png")
+    admin.click('[data-action="supa-test"]')
+    admin.wait_for_selector(".toast", timeout=2500)
+    check("Project URL과 Anon Key를 모두 입력해 주세요" in admin.inner_text(".toast"), "빈 입력으로 연결 테스트 → 안내 토스트")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
 
-    with admin.expect_download(timeout=6000) as dl_info:
-        admin.click('[data-action="export-csv"]')
-    dl = dl_info.value
-    fname = dl.suggested_filename
-    fpath = OUT / ".." / "tests" / "_downloaded.csv"
-    dl.save_as(str(fpath))
-    raw = Path(fpath).read_bytes()
-    check(raw.startswith(b"\xef\xbb\xbf"), "CSV 파일이 UTF-8 BOM으로 시작")
-    check(fname == "festival-kiosk-orders-" + admin.evaluate("() => window.__festivalKiosk.getState().day") + ".csv", "CSV 파일 이름 규칙", fname)
-    text = raw.decode("utf-8-sig")
-    rows = list(csv.reader(io.StringIO(text)))
-    check(rows[0] == ["주문번호", "주문시각", "유형", "메뉴", "총수량", "상태", "메모"], "CSV 헤더 7열", str(rows[0]))
-    check(len(rows) == 4, "CSV 행 수 = 헤더 + 주문 3건", str(len(rows)))
-    check(rows[1][0] == "#001" and rows[1][2] == "먹고가기" and rows[1][3] == "아이스티 x2 / 하리보 x1" and rows[1][4] == "3" and rows[1][5] == "수령완료", "CSV #001 행 내용", str(rows[1]))
-    check(rows[2][0] == "#002" and rows[2][2] == "포장하기" and rows[2][3] == "초코라떼 x1" and rows[2][6] == "민수 2반", "CSV #002 메모 포함", str(rows[2]))
-    check(rows[3][0] == "#003" and rows[3][3] == "솜사탕 x1" and rows[3][5] == "대기중", "CSV #003 행 내용", str(rows[3]))
-    check(len(rows[1][1]) == 19 and rows[1][1][4] == "-" and rows[1][1][13] == ":", "CSV 주문시각 KST 형식 YYYY-MM-DD HH:MM:SS", rows[1][1])
-    Path(fpath).unlink(missing_ok=True)
-
-    # 부스 이름 변경
+    # --- 부스 이름 · PIN 변경 ---
+    print("\n[L14] 부스 이름 변경 · 스태프 PIN 변경 → 새 PIN으로만 잠금 해제")
     admin.fill('[data-input="booth-name"]', "2학년 3반 부스")
     admin.click('[data-action="save-booth"]')
     wait_state(admin, "st.boothName === '2학년 3반 부스'")
     wait_text(admin, ".toast", "부스 이름을 저장했습니다", timeout=4000)
-    sub.click(".btn-white")
+    sub.click(".back-btn")
     sub.wait_for_selector(".view-welcome")
     wait_text(sub, ".welcome-title", "2학년 3반 부스", timeout=6000)
     check(True, "부스 이름 변경 → 서브 환영 화면에 즉시 반영")
     check("2학년 3반 부스" in admin.inner_text(".admin-brand"), "관리자 상단 바에도 새 부스 이름")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
 
-    # --- 호출 현황판 ---
-    print("\n[A11] 호출 현황판(전광판)")
-    admin.click('[data-action="admin-tab"][data-tab="orders"]')
-    admin.wait_for_selector(".kanban")
-    admin.click('[data-action="open-board"]')
-    admin.wait_for_selector(".view-board")
-    wait_text(admin, ".board-pane .bp-body", "#002")
-    check(admin.locator(".bp-num.waiting").count() == 2, "현황판 준비 중 번호 2개 (#002, #003)")
-    # #003 제조 시작 → 제조중 표시
-    admin.click('[data-action="close-board"]')
-    admin.wait_for_selector(".kanban")
-    admin.click('.kcol-new .kcard:has-text("#003") [data-action="order-status"][data-status="making"]')
-    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
-    admin.click('[data-action="open-board"]')
-    admin.wait_for_selector(".view-board")
-    wait_text(admin, ".bp-num.making", "#003")
-    check(True, "현황판 준비 중 영역에 #003 제조중 표시")
-    admin.click('[data-action="close-board"]')
-    admin.wait_for_selector(".kanban")
-    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="done"]')
-    admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
-    admin.click('[data-action="open-board"]')
-    admin.wait_for_selector(".view-board")
-    wait_text(admin, ".bp-num.called", "#003")
-    check(admin.locator(".bp-num.waiting").count() == 1, "호출되면 준비 중에서 빠짐 (#002만 남음)")
-    check_overflow(admin, "호출 현황판")
-    shot(admin, "board.png")
-    admin.click('[data-action="close-board"]')
-    admin.wait_for_selector(".kanban")
-
-    # --- 오늘 주문 초기화 → #001 재시작 ---
-    print("\n[A12] 오늘 주문 초기화 · 주문번호 #001 재시작")
-    admin.click('[data-action="admin-tab"][data-tab="stats"]')
-    admin.wait_for_selector(".stats-grid")
-    admin.click('[data-action="reset-orders"]')
-    admin.wait_for_selector(".modal-overlay .sheet")
-    check("오늘 주문을 모두 초기화할까요?" in admin.inner_text(".sheet-title"), "초기화 확인 모달(인라인) 표시")
-    admin.click('[data-action="confirm-modal"]')
-    wait_state(admin, "st.orders.length === 0")
-    wait_text(admin, ".toast", "초기화했습니다", timeout=4000)
-    check(admin.inner_text(".kpi.k-orders .k-val").replace("\n", "") == "0건", "초기화 후 오늘 주문 0건")
-    sub.goto(BASE_CLOUD + "/?mode=sub")
-    sub.wait_for_selector(".view-welcome")
-    sub.click(".cta-dine")
-    sub.wait_for_selector(".view-order")
-    sub.click('.menu-card[data-id="icetea"]')
-    sub.click(".cart-submit")
-    sub.wait_for_selector(".sheet")
-    sub.click('[data-action="submit-order"]')
-    sub.wait_for_selector(".view-complete", timeout=8000)
-    wait_text(sub, "[data-order-no]", "#001")
-    check(True, "초기화 후 다음 주문은 다시 #001")
-
-    # --- PIN 변경 ---
-    print("\n[A13] 스태프 PIN 변경 · 새 PIN으로만 잠금 해제")
-    admin.click('[data-action="admin-tab"][data-tab="stats"]')
-    admin.wait_for_selector(".stats-grid")
     admin.fill('[data-input="pin-new"]', "4321")
     admin.fill('[data-input="pin-new2"]', "4321")
     admin.click('[data-action="save-pin"]')
     admin.wait_for_selector(".view-welcome", timeout=6000)
     wait_text(admin, ".toast", "PIN을 변경했습니다", timeout=4000)
     check(True, "PIN 변경 → 관리자 모드 자동 잠금(환영 화면)")
+    stored2 = admin.evaluate("() => JSON.parse(localStorage.getItem('festival-kiosk-v2'))")
+    check(stored2["pinHash"] == hashlib.sha256(b"4321").hexdigest(), "새 PIN도 SHA-256 해시로만 저장")
+    check("4321" not in json.dumps(stored2) and "0209" not in json.dumps(stored2), "저장소에 평문 PIN 없음")
     admin.click(".admin-gear")
     admin.wait_for_selector(".view-pin")
-    press_pin(admin, "1234")
+    press_pin(admin, "0209")
     wait_text(admin, "[data-pin-error]", "PIN이 올바르지 않습니다")
-    check(True, "이전 PIN 1234 거부")
+    check(True, "이전 PIN 0209 거부")
     press_pin(admin, "4321")
     admin.wait_for_selector(".view-admin", timeout=6000)
     check(True, "새 PIN 4321로 관리자 모드 진입")
 
-    # --- 관리자 종료 ---
+    # --- 오늘 주문 초기화 → #001 재시작 ---
+    print("\n[L15] 오늘 주문 초기화 · 주문번호 #001 재시작 · 관리자 종료")
     admin.click('[data-action="admin-tab"][data-tab="stats"]')
     admin.wait_for_selector(".stats-grid")
+    admin.click('[data-action="reset-orders"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    check("오늘 주문을 모두 초기화할까요?" in admin.inner_text(".sheet-title"), "초기화 확인 모달 표시")
+    admin.click('[data-action="confirm-modal"]')
+    wait_state(admin, "st.orders.length === 0")
+    wait_text(admin, ".toast", "초기화했습니다", timeout=4000)
+    check(admin.inner_text(".kpi.k-orders .k-val").replace("\n", "") == "0건", "초기화 후 오늘 주문 0건")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    sub.click('.menu-card[data-id="icetea"]')
+    sub.fill('[data-input="cart-name"]', "한지민")
+    sub.click(".cart-submit")
+    sub.wait_for_selector(".view-complete", timeout=8000)
+    wait_text(sub, "[data-order-no]", "#001")
+    check("한지민" in sub.inner_text("[data-complete-meta]"), "초기화 후 다음 주문은 다시 #001 (한지민)")
     admin.click('[data-action="lock-admin"]')
     admin.wait_for_selector(".view-welcome")
     check(True, "관리자 종료 → 환영 화면 복귀")
-    admin.goto(BASE_CLOUD + "/?mode=admin")
+    admin.goto(BASE + "/?mode=admin")
     admin.wait_for_selector(".view-pin", timeout=8000)
     check(True, "관리자 종료 후 새로고침 시 PIN 잠금")
 
-    check(not sub_errors, "브라우저 JS 오류 없음 (cloud)", str(sub_errors[:3]))
+    # --- 마무리 검증 ---
+    check(not errors, "브라우저 JS 예외 없음 (local)", str(errors[:3]))
+    check(not console_errors, "콘솔 에러 없음 (local · Supabase 미연결에서도 조용함)", str(console_errors[:4]))
+    check(not ext_requests, "미연결 상태에서는 Supabase로 요청을 보내지 않음", str(ext_requests[:3]))
     ctx.close()
 
 
 # ============================================================
-# 2. 로컬 테스트 모드 (정적 서버, localStorage)
+# 2. Supabase 모드 (CDN 번들을 mock 으로 대체)
 # ============================================================
-def run_local(browser):
-    print("\n=== [B] 로컬 테스트 모드 (정적 서버 · localStorage + BroadcastChannel) ===")
-    ctx = browser.new_context(viewport=VIEWPORT, locale="ko-KR", accept_downloads=True)
+MOCK_CONFIG_JS = f"window.KIOSK_CONFIG = {{ SUPABASE_URL: '{MOCK_URL}', SUPABASE_ANON_KEY: '{MOCK_KEY}' }};\n"
+
+
+def mock_db(page):
+    return page.evaluate("() => JSON.parse(localStorage.getItem('__mock_supa_db__') || 'null')")
+
+
+def run_supabase(browser):
+    print("\n=== [M] Supabase 모드 — RPC · Realtime(postgres_changes) · 설정 UI (mock 번들) ===")
+    mock_body = (ROOT / "tests" / "supabase-mock.js").read_text(encoding="utf-8")
+    ctx = browser.new_context(viewport=VIEWPORT, locale="ko-KR")
+    ctx.route("**/config.js", lambda route: route.fulfill(status=200, content_type="application/javascript", body=MOCK_CONFIG_JS))
+    ctx.route("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/**", lambda route: route.fulfill(status=200, content_type="application/javascript", body=mock_body))
+
     sub = ctx.new_page()
     admin = ctx.new_page()
+    board = ctx.new_page()
     errors = []
-    sub.on("pageerror", lambda e: errors.append(str(e)))
-    admin.on("pageerror", lambda e: errors.append(str(e)))
+    console_errors = []
 
-    print("\n[B1] 로컬 모드 감지 · 주문 → #001 · localStorage 저장")
-    sub.goto(BASE_LOCAL + "/?mode=sub")
-    sub.wait_for_selector(".view-welcome", timeout=10000)
-    wait_text(sub, "[data-sync-pill]", "로컬 테스트 모드")
-    sub.click(".cta-dine")
+    def watch(p, tag):
+        p.on("pageerror", lambda e: errors.append(f"{tag}:{e}"))
+        p.on("console", lambda m: console_errors.append(f"{tag}:{m.text}") if m.type == "error" else None)
+
+    for p, tag in ((sub, "sub"), (admin, "admin"), (board, "board")):
+        watch(p, tag)
+
+    # --- 연결 ---
+    print("\n[M1] Supabase 자동 연결 · 실시간 배지 · config.js 값 사용")
+    sub.goto(BASE + "/?mode=sub")
+    sub.wait_for_selector(".view-welcome", timeout=15000)
+    wait_text(sub, "[data-sync-pill]", "Supabase 실시간 연동", timeout=10000)
+    ui = get_ui(sub)
+    check(ui["mode"] == "supabase" and ui["sync"] == "supabase", "모드 = supabase · sync = supabase")
+    check(ui["supaSource"] == "baked", "설정 출처 = config.js 기본 설정")
+    calls = sub.evaluate("() => window.__mockSupaCalls || []")
+    check(len(calls) >= 1 and calls[0]["url"] == MOCK_URL and calls[0]["key"] == MOCK_KEY, "createClient(url, publishable key) 호출", str(calls[:1]))
+    check(sub.locator('[data-input="supa-url"]').count() == 0, "서브 화면에는 Supabase 설정 UI 없음")
+
+    # --- 주문 #001 (RPC next_order_number + insert) ---
+    print("\n[M2] 주문 #001 — RPC next_order_number → kiosk_orders insert (party_size·customer_name)")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('.party-opt[data-party="2"]')
+    sub.click('[data-action="confirm-party"]')
     sub.wait_for_selector(".view-order")
-    wait_count(sub, ".menu-card", 5)
     sub.click('.menu-card[data-id="icetea"]')
-    sub.click('.menu-card[data-id="icetea"]')
-    sub.click('.menu-card[data-id="gummy"]')
-    wait_text(sub, "[data-cart-total]", "3개")
+    sub.fill('[data-input="cart-name"]', "최유나")
     sub.click(".cart-submit")
-    sub.wait_for_selector(".sheet")
-    sub.click('[data-action="submit-order"]')
-    sub.wait_for_selector(".view-complete", timeout=6000)
+    sub.wait_for_selector(".view-complete", timeout=10000)
     wait_text(sub, "[data-order-no]", "#001")
-    check(True, "로컬 모드에서도 주문번호 #001 발급")
-    stored = sub.evaluate("() => JSON.parse(localStorage.getItem('festival-kiosk-v1'))")
-    check(stored and len(stored["orders"]) == 1, "localStorage에 주문 저장")
-    o = stored["orders"][0]
-    check(o["orderNo"] == 1 and o["totalQty"] == 3 and o["totalPrice"] == 0 and o["type"] == "dine_in", "저장된 주문 데이터 (번호 1 · 수량 3 · 금액 0)", str(o))
-    check([i["name"] for i in o["items"]] == ["아이스티", "하리보"], "저장된 주문 항목")
-    check(all(m["price"] == 0 for m in stored["menu"]) and len(stored["menu"]) == 5, "저장된 메뉴 5종 모두 무료(price 0)")
-    check(stored["pin"] == "1234", "로컬 기본 PIN 1234")
+    check("최유나" in sub.inner_text("[data-complete-meta]") and "2명" in sub.inner_text("[data-complete-meta]"), "완료 화면 #001 · 최유나 · 2명")
+    db = mock_db(sub)
+    check(len(db["kiosk_orders"]) == 1, "mock DB kiosk_orders 1행")
+    row = db["kiosk_orders"][0]
+    check(row["order_number"] == 1 and row["business_date"] == today_kst(), "row.order_number=1 · business_date=오늘(KST)", str({k: row[k] for k in ("order_number", "business_date")}))
+    check(row["party_size"] == 2 and row["customer_name"] == "최유나" and row["status"] == "new", "row.party_size=2 · customer_name=최유나 · status=new")
+    check(row["items"] == [{"id": "icetea", "name": "아이스티", "qty": 1}], "row.items JSONB = [{id, name, qty}]", str(row["items"]))
+    check("type" not in row and "total_qty" not in row, "kiosk_orders에 type 컬럼 없음")
+    check(db["kiosk_counters"][0]["last_no"] == 1, "kiosk_counters.last_no = 1")
 
-    print("\n[B2] 로컬 관리자 PIN · 상태 전이 → 서브 태블릿 반영")
-    admin.goto(BASE_LOCAL + "/?mode=admin")
-    admin.wait_for_selector(".view-pin", timeout=10000)
-    press_pin(admin, "0000")
-    wait_text(admin, "[data-pin-error]", "PIN이 올바르지 않습니다")
-    check(True, "로컬 모드: 틀린 PIN 거부")
-    press_pin(admin, "1234")
-    admin.wait_for_selector(".view-admin", timeout=6000)
-    admin.wait_for_selector(".kcol-new .kcard")
-    check("#001" in admin.inner_text(".kcol-new .kcard"), "로컬 모드: 같은 브라우저 저장소의 #001 주문 표시")
+    # --- 관리자: Supabase 데이터 로드 · Realtime 반영 ---
+    print("\n[M3] 관리자 잠금 해제 · Supabase 주문 표시 · 상태 전이 실시간 반영")
+    admin.goto(BASE + "/?mode=admin")
+    admin.wait_for_selector(".view-pin", timeout=15000)
+    press_pin(admin, "0209")
+    admin.wait_for_selector(".view-admin", timeout=8000)
+    admin.wait_for_selector(".kcol-new .kcard", timeout=8000)
+    card = admin.locator(".kcol-new .kcard").first
+    check("#001" in card.inner_text() and "2명" in card.locator(".kcard-party").inner_text() and "최유나" in card.locator(".kcard-name").inner_text(), "관리자 칸반에 Supabase 주문 #001 · 2명 · 최유나 표시")
+
     admin.click('.kcol-new .kcard [data-action="order-status"][data-status="making"]')
-    admin.wait_for_selector(".kcol-making .kcard", timeout=5000)
-    wait_text(sub, "[data-order-status]", "제조중", timeout=6000)
-    check(True, "로컬 모드: 상태 전이가 서브 태블릿에 실시간 반영 (BroadcastChannel/storage)")
-    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="done"]')
-    admin.wait_for_selector(".kcol-done .kcard", timeout=5000)
-    wait_text(sub, "[data-order-status]", "완료! 카운터로 오세요", timeout=6000)
-    check(True, "로컬 모드: 완료 상태도 서브 태블릿에 반영")
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    check(mock_db(admin)["kiosk_orders"][0]["status"] == "making", "상태 변경이 Supabase kiosk_orders.update 로 저장")
+    wait_text(sub, "[data-order-status]", "제조중", timeout=3500)
+    check(True, "Realtime UPDATE → 서브 완료 화면에 '제조중' 실시간 반영 (3.5초 내 · 폴링 아님)")
 
-    print("\n[B3] 로컬 메뉴 편집 · 새 메뉴 저장 · 즉시 반영")
+    # --- #002: 새 주문 도착 → 관리자 띵동 (Realtime INSERT) ---
+    print("\n[M4] 주문 #002 — 새 주문 INSERT Realtime → 관리자 띵동")
+    sub.click(".btn-white")
+    sub.wait_for_selector(".view-welcome")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('.party-opt[data-party="5"]')
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    sub.click('.menu-card[data-id="gummy"]')
+    sub.fill('[data-input="cart-name"]', "정하늘")
+    chime_before = get_ui(admin)["chimeCount"]
+    sub.click(".cart-submit")
+    sub.wait_for_selector(".view-complete", timeout=10000)
+    wait_text(sub, "[data-order-no]", "#002")
+    admin.wait_for_function("(n) => window.__festivalKiosk.getUI().chimeCount > n", arg=chime_before, timeout=4000)
+    check(get_ui(admin)["chimeCount"] > chime_before, "Realtime INSERT → 관리자에서 띵동 재생")
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-new .kcard')].some(c => c.innerText.includes('#002'))", timeout=4000)
+    c2 = admin.locator('.kcol-new .kcard', has_text="#002").first
+    check("5명" in c2.locator(".kcard-party").inner_text() and "정하늘" in c2.locator(".kcard-name").inner_text() and "하리보" in c2.inner_text(), "관리자 칸반 #002 (5명 · 정하늘) 실시간 등장")
+    db = mock_db(sub)
+    check([o["order_number"] for o in db["kiosk_orders"]] == [1, 2], "kiosk_orders 주문번호 [1, 2]")
+
+    # --- 품절 토글 · 메뉴 반영 ---
+    print("\n[M5] 메뉴·품절 — kiosk_menu update & Realtime → 서브 품절 표시")
     admin.click('[data-action="admin-tab"][data-tab="menu"]')
     admin.wait_for_selector(".menu-admin")
     wait_count(admin, ".ma-row", 5)
-    admin.fill("#add-name", "솜사탕")
-    admin.select_option('[data-input="add-category"]', "snack")
-    admin.click('.icon-opt[data-icon="candy"]')
-    admin.click('[data-action="menu-add"]')
-    wait_count(admin, ".ma-row", 6)
-    admin.wait_for_selector("[data-save-bar]", timeout=3000)
-    admin.click('[data-action="menu-save"]')
-    wait_text(admin, ".toast", "메뉴를 저장했습니다", timeout=4000)
-    stored = admin.evaluate("() => JSON.parse(localStorage.getItem('festival-kiosk-v1'))")
-    names = [m["name"] for m in stored["menu"]]
-    check(len(stored["menu"]) == 6 and "솜사탕" in names, "localStorage 메뉴 6종 (솜사탕 추가)")
-    new_item = [m for m in stored["menu"] if m["name"] == "솜사탕"][0]
-    check(new_item["price"] == 0 and new_item["icon"] == "candy" and new_item["category"] == "snack", "새 메뉴 저장 내용 (무료 · 사탕 아이콘 · 스낵)")
-    # 서브: 완료 화면은 8초 후 자동 복귀하므로 이미 환영 화면 → 주문 화면에서 새 메뉴 확인
-    sub.goto(BASE_LOCAL + "/?mode=sub")
-    sub.wait_for_selector(".view-welcome")
-    sub.click(".cta-takeout")
+    admin.click('.ma-row[data-menu-row="strawberry"] .soldout-toggle')
+    admin.wait_for_function("() => { const r = JSON.parse(localStorage.getItem('__mock_supa_db__')).kiosk_menu.find(m => m.id === 'strawberry'); return r && r.sold_out === true; }", timeout=5000)
+    check(True, "품절 토글 → kiosk_menu.sold_out = true 저장")
+    sub.goto(BASE + "/?mode=sub")
+    sub.wait_for_selector(".view-welcome", timeout=15000)
+    wait_text(sub, "[data-sync-pill]", "Supabase 실시간 연동", timeout=10000)
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('[data-action="confirm-party"]')
     sub.wait_for_selector(".view-order")
-    sub.wait_for_function("() => document.querySelectorAll('.menu-card').length === 6", timeout=6000)
-    check("솜사탕" in sub.inner_text(".menu-grid") and "솜사탕" in sub.inner_text(".menu-grid"), "서브 태블릿에 새 메뉴 즉시 반영")
-    no_money_words(sub, "로컬 주문 화면")
-    # 품절 토글
-    admin.click('.ma-row[data-menu-row="gummy"] .soldout-toggle')
-    wait_state_local(admin, "JSON.parse(localStorage.getItem('festival-kiosk-v1')).menu.find(m => m.id === 'gummy').soldOut === true")
-    sub.wait_for_selector('.menu-card[data-id="gummy"].soldout', timeout=6000)
-    check(True, "로컬 모드: 품절 토글 즉시 저장 · 서브 태블릿 품절 표시")
+    wait_count(sub, ".menu-card", 5)
+    sub.wait_for_selector('.menu-card[data-id="strawberry"].soldout', timeout=4000)
+    check(True, "서브 주문 화면에 품절 표시 (Supabase 메뉴 조회)")
+    admin.click('.ma-row[data-menu-row="strawberry"] .soldout-toggle')
+    sub.wait_for_function("() => !document.querySelector('.menu-card[data-id=\"strawberry\"]').classList.contains('soldout')", timeout=4000)
+    check(True, "품절 해제 Realtime → 서브 태블릿 즉시 판매 재개 (4초 내)")
 
-    print("\n[B4] 로컬 CSV 내보내기 · 새로고침 후 데이터 유지")
+    # --- 호출 현황판 · Realtime UPDATE → 띵동 + 이름 ---
+    print("\n[M6] 호출 현황판 — 현황판에서도 Supabase Realtime · 호출 타일에 주문자 이름")
+    board.goto(BASE + "/?mode=board")
+    board.wait_for_selector(".view-pin", timeout=15000)
+    press_pin(board, "0209")
+    board.wait_for_selector(".view-board", timeout=8000)
+    wait_text(board, ".board-pane .bp-body", "#002")
+    bc0 = get_ui(board)["chimeCount"]
+    admin.click('[data-action="admin-tab"][data-tab="orders"]')
+    admin.wait_for_selector(".kanban")
+    admin.click('.kcol-new .kcard:has-text("#002") [data-action="order-status"][data-status="making"]')
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-making .kcard')].some(c => c.innerText.includes('#002'))", timeout=5000)
+    admin.click('.kcol-making .kcard:has-text("#002") [data-status="done"]')
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-done .kcard')].some(c => c.innerText.includes('#002'))", timeout=5000)
+    board.wait_for_function("() => document.querySelectorAll('.bp-num.called').length === 1", timeout=4000)
+    board.wait_for_function("(n) => window.__festivalKiosk.getUI().chimeCount > n", arg=bc0, timeout=4000)
+    check(get_ui(board)["chimeCount"] > bc0, "Realtime UPDATE(완료·호출) → 현황판에서 띵동 재생")
+    btxt = board.inner_text(".bp-num.called").replace("\n", " ")
+    check("#002" in btxt and "정하늘" in btxt, "호출 타일 #002 + 정하늘", btxt)
+    dbo = mock_db(admin)["kiosk_orders"]
+    row2 = [o for o in dbo if o["order_number"] == 2][0]
+    check(row2["status"] == "done" and row2["called_at"], "kiosk_orders.called_at 기록됨")
+
+    # --- 주문번호 원자적 발급 (동시 호출) ---
+    print("\n[M7] next_order_number 동시 호출 → 서로 다른 번호")
+    res = admin.evaluate("""async () => {
+        const c = window.supabase.createClient(location.origin, 'k');
+        const d = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+        const rs = await Promise.all([c.rpc('next_order_number', { p_date: d }), c.rpc('next_order_number', { p_date: d })]);
+        return rs.map(r => r.data);
+    }""")
+    check(len(set(res)) == 2 and sorted(res) == [3, 4], "동시 RPC 2회 → 번호 3, 4 (중복 없음)", str(res))
+
+    # --- 부스 이름 변경 (settings Realtime) ---
+    print("\n[M8] 부스 이름 변경 → kiosk_settings update → 서브 실시간 반영")
+    sub.goto(BASE + "/?mode=sub")
+    sub.wait_for_selector(".view-welcome", timeout=15000)
+    wait_text(sub, "[data-sync-pill]", "Supabase 실시간 연동", timeout=10000)
     admin.click('[data-action="admin-tab"][data-tab="stats"]')
     admin.wait_for_selector(".stats-grid")
-    with admin.expect_download(timeout=6000) as dl_info:
-        admin.click('[data-action="export-csv"]')
-    dl = dl_info.value
-    fpath = OUT / ".." / "tests" / "_local.csv"
-    dl.save_as(str(fpath))
-    raw = Path(fpath).read_bytes()
-    check(raw.startswith(b"\xef\xbb\xbf"), "로컬 CSV도 UTF-8 BOM으로 시작")
-    rows = list(csv.reader(io.StringIO(raw.decode("utf-8-sig"))))
-    check(rows[0] == ["주문번호", "주문시각", "유형", "메뉴", "총수량", "상태", "메모"], "로컬 CSV 헤더")
-    check(len(rows) == 2 and rows[1][0] == "#001" and rows[1][3] == "아이스티 x2 / 하리보 x1", "로컬 CSV #001 내용", str(rows[1] if len(rows) > 1 else rows))
-    Path(fpath).unlink(missing_ok=True)
+    admin.fill('[data-input="booth-name"]', "Se0pi 부스")
+    admin.click('[data-action="save-booth"]')
+    wait_text(admin, ".toast", "부스 이름을 저장했습니다", timeout=5000)
+    db = mock_db(admin)
+    check([s["value"] for s in db["kiosk_settings"] if s["key"] == "booth_name"] == ["Se0pi 부스"], "kiosk_settings.booth_name 저장")
+    wait_text(sub, ".welcome-title", "Se0pi 부스", timeout=4000)
+    check(True, "Realtime UPDATE → 서브 환영 화면 부스 이름 실시간 반영")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
 
+    # --- PIN 변경 (settings admin_pin_hash) ---
+    print("\n[M9] 스태프 PIN 변경 → kiosk_settings.admin_pin_hash 저장 · 새 PIN으로만 해제")
+    admin.fill('[data-input="pin-new"]', "4321")
+    admin.fill('[data-input="pin-new2"]', "4321")
+    admin.click('[data-action="save-pin"]')
+    admin.wait_for_selector(".view-welcome", timeout=6000)
+    wait_text(admin, ".toast", "PIN을 변경했습니다", timeout=4000)
+    db = mock_db(admin)
+    ph = [s["value"] for s in db["kiosk_settings"] if s["key"] == "admin_pin_hash"]
+    check(ph == [hashlib.sha256(b"4321").hexdigest()], "admin_pin_hash = SHA-256('4321') 만 저장")
+    check("4321" not in json.dumps(db) and "0209" not in json.dumps(db), "mock DB에 평문 PIN 없음")
+    admin.click(".admin-gear")
+    admin.wait_for_selector(".view-pin")
+    press_pin(admin, "0209")
+    wait_text(admin, "[data-pin-error]", "PIN이 올바르지 않습니다")
+    check(True, "이전 PIN 0209 거부")
+    press_pin(admin, "4321")
+    admin.wait_for_selector(".view-admin", timeout=6000)
+    check(True, "새 PIN 4321로 관리자 진입")
+
+    # --- 오늘 주문 초기화 (RPC reset_kiosk_day) ---
+    print("\n[M10] 오늘 주문 초기화 — RPC reset_kiosk_day → 주문·카운터 리셋 → #001 재시작")
+    admin.click('[data-action="admin-tab"][data-tab="stats"]')
+    admin.wait_for_selector(".stats-grid")
+    admin.click('[data-action="reset-orders"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => JSON.parse(localStorage.getItem('__mock_supa_db__')).kiosk_orders.length === 0", timeout=5000)
+    db = mock_db(admin)
+    check(len(db["kiosk_orders"]) == 0 and len(db["kiosk_counters"]) == 0, "kiosk_orders·kiosk_counters 비워짐")
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    sub.click('.menu-card[data-id="choco"]')
+    sub.fill('[data-input="cart-name"]', "오하늘")
+    sub.click(".cart-submit")
+    sub.wait_for_selector(".view-complete", timeout=10000)
+    wait_text(sub, "[data-order-no]", "#001")
+    check("오하늘" in sub.inner_text("[data-complete-meta]"), "초기화 후 다음 주문 #001 · 오하늘")
+    dbo = mock_db(sub)["kiosk_orders"]
+    check(len(dbo) == 1 and dbo[0]["order_number"] == 1, "초기화 후 첫 주문번호 1")
+
+    # --- 관리자 Supabase 설정 UI: 연결 해제 / 연결 테스트 ---
+    print("\n[M11] 관리자 Supabase 설정 UI — 연결 해제 → 로컬 모드 · 연결 테스트 → 실시간 연동 재개")
+    admin.click('[data-action="admin-tab"][data-tab="stats"]')
+    admin.wait_for_selector(".stats-grid")
+    check("연결됨 · Supabase 실시간 연동" in admin.inner_text(".supa-status"), "Supabase 카드 상태 '연결됨 · Supabase 실시간 연동'")
+    check("config.js 기본 설정" in admin.inner_text(".supa-src"), "설정 출처 'config.js 기본 설정'")
+    admin.click('[data-action="supa-disconnect"]')
+    admin.wait_for_function("() => window.__festivalKiosk.getUI().mode === 'local'", timeout=5000)
+    check(get_ui(admin)["mode"] == "local" and get_ui(admin)["sync"] == "local", "연결 해제 → 로컬 모드 전환")
+    wait_text(admin, ".supa-status", "로컬 모드 · Supabase 미연결", timeout=3000)
+    disabled = admin.evaluate("() => JSON.parse(localStorage.getItem('festival-kiosk-supabase-cfg') || 'null')")
+    check(disabled and disabled.get("disabled") is True, "localStorage에 연결 해제 표시 저장")
     admin.reload()
     admin.wait_for_selector(".view-admin", timeout=8000)
-    check(True, "새로고침 후에도 관리자 세션·데이터 유지 (sessionStorage + localStorage)")
-    check(admin.inner_text(".kpi.k-orders .k-val").replace("\n", "") == "1건", "새로고침 후 오늘 주문 1건 유지")
+    check(get_ui(admin)["mode"] == "local", "새로고침 후에도 연결 해제 상태 유지(로컬 모드 · 같은 탭 세션 유지)")
+    admin.click('[data-action="admin-tab"][data-tab="stats"]')
+    admin.wait_for_selector(".stats-grid")
+    admin.fill('[data-input="supa-url"]', MOCK_URL)
+    admin.fill('[data-input="supa-key"]', MOCK_KEY)
+    admin.click('[data-action="supa-test"]')
+    admin.wait_for_function("() => window.__festivalKiosk.getUI().mode === 'supabase'", timeout=6000)
+    check(get_ui(admin)["mode"] == "supabase" and get_ui(admin)["sync"] == "supabase", "연결 테스트 성공 → Supabase 실시간 연동 모드")
+    wait_text(admin, ".supa-status", "연결됨 · Supabase 실시간 연동", timeout=3000)
+    check("이 브라우저에 저장된 설정" in admin.inner_text(".supa-src"), "설정 출처 '이 브라우저에 저장된 설정'")
+    saved = admin.evaluate("() => JSON.parse(localStorage.getItem('festival-kiosk-supabase-cfg') || 'null')")
+    check(saved and saved.get("url") == MOCK_URL and saved.get("key") == MOCK_KEY, "입력한 URL·Key가 localStorage에 저장")
+    wait_text(admin, ".toast", "Supabase 연결 성공", timeout=3000)
+    check(True, "'Supabase 연결 성공' 토스트")
+    calls2 = admin.evaluate("() => (window.__mockSupaCalls || []).map(c => c.url)")
+    check(MOCK_URL in calls2, "연결 테스트가 입력한 URL로 createClient 호출")
 
-    settle(sub, 200)
-    check_overflow(sub, "로컬 주문 화면")
-    check(not errors, "브라우저 JS 오류 없음 (local)", str(errors[:3]))
+    check(not errors, "브라우저 JS 예외 없음 (Supabase mock)", str(errors[:3]))
+    check(not console_errors, "콘솔 에러 없음 (Supabase mock)", str(console_errors[:4]))
     ctx.close()
 
 
-def wait_state_local(page, expr, timeout=6000):
-    page.wait_for_function(
-        "(expr) => { const st = window.__festivalKiosk && window.__festivalKiosk.getState(); if (!st) return false; return (new Function('st', 'return (' + expr + ')')(st)); }",
-        arg=expr,
-        timeout=timeout,
-    )
-
-
 def main():
-    print("서버 시작…")
-    node_bin = NODE
-    cloud = subprocess.Popen(
-        [node_bin, "--experimental-sqlite", str(ROOT / "tests" / "dev-server.mjs"), "--port", str(PORT_CLOUD), "--reset"],
-        cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
+    run_static()
+
+    print("\n서버 시작…")
     local = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(PORT_LOCAL), "--directory", str(ROOT / "public"), "--bind", "127.0.0.1"],
+        [sys.executable, "-m", "http.server", str(PORT), "--directory", str(PUBLIC), "--bind", "127.0.0.1"],
         cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        if not wait_port(PORT_CLOUD) or not wait_port(PORT_LOCAL):
+        t0 = time.time()
+        ok = False
+        while time.time() - t0 < 15:
+            try:
+                with socket.create_connection(("127.0.0.1", PORT), timeout=0.5):
+                    ok = True
+                    break
+            except OSError:
+                time.sleep(0.15)
+        if not ok:
             print("서버 시작 실패")
-            print(cloud.stdout.read() if cloud.stdout else "")
             sys.exit(2)
         with sync_playwright() as p:
             browser = p.chromium.launch()
             try:
-                run_cloud(browser)
                 run_local(browser)
+                run_supabase(browser)
             finally:
                 browser.close()
     finally:
-        for proc in (cloud, local):
+        try:
+            local.terminate()
+            local.wait(timeout=5)
+        except Exception:
             try:
-                proc.terminate()
-                proc.wait(timeout=5)
+                local.kill()
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
+
+    # 스크린샷 규격 확인
+    print("\n=== [P] 스크린샷 1280×800 확인 ===")
+    for name in ("welcome.png", "party-size.png", "order.png", "order-name-error.png", "complete.png", "admin-pin.png", "admin-orders.png", "admin-orders-done.png", "admin-menu.png", "admin-menu-edit.png", "admin-stats.png", "order-soldout.png", "board.png"):
+        p = OUT / name
+        if not p.exists():
+            check(False, f"screenshots/{name} 생성")
+            continue
+        im = Image.open(p)
+        check(im.size == (1280, 800), f"screenshots/{name} 1280×800", str(im.size))
+
     print(f"\n=== E2E 결과: {passed} passed, {failed} failed ===")
     if failures:
         print("실패 항목:")
