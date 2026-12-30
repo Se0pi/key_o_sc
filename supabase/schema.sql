@@ -15,6 +15,9 @@
 --   · next_order_number(p_date) : 두 태블릿이 같은 초에 주문해도 번호가 겹치지 않게
 --                                 원자적으로 1씩 증가한 주문번호를 돌려줍니다.
 --   · reset_kiosk_day(p_date)   : 그 날짜의 주문과 카운터를 함께 초기화합니다.
+--   · reset_all_kiosk_orders()   : (선택) 모든 날짜의 주문과 카운터를 한 번에 비웁니다.
+--                                 아직 이 함수가 없는 스키마에서도 앱은 reset_kiosk_day 를
+--                                 날짜별로 호출해 동작합니다.
 --
 -- 보안
 --   · 이 키오스크는 학급 부스용 공개 화면입니다. 로그인 없이 두 태블릿이 바로
@@ -159,6 +162,28 @@ $$;
 
 revoke all on function public.reset_kiosk_day(text) from public;
 grant execute on function public.reset_kiosk_day(text) to anon, authenticated;
+
+-- ------------------------------------------------------------
+-- 4b) 전체 주문 기록 비우기 RPC (모든 날짜 주문 · 카운터 한 번에)
+-- ------------------------------------------------------------
+create or replace function public.reset_all_kiosk_orders()
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_count integer;
+begin
+  delete from public.kiosk_orders;
+  get diagnostics v_count = row_count;
+  delete from public.kiosk_counters;
+  return v_count;
+end;
+$$;
+
+revoke all on function public.reset_all_kiosk_orders() from public;
+grant execute on function public.reset_all_kiosk_orders() to anon, authenticated;
 
 -- ------------------------------------------------------------
 -- 5) 권한 (anon = 키오스크 브라우저의 publishable 키)

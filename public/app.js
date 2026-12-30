@@ -36,6 +36,24 @@
     cancelled: [],
   };
   var STATUS_LABEL = { new: '대기중', making: '제조중', done: '완료', picked_up: '수령완료', cancelled: '취소' };
+  var UNDO_TOAST_MS = 6500;
+  var RESTORE_LABEL = { new: '대기', making: '제조중', done: '완료' };
+
+  // 상태 되돌리기 허용 범위 — 일반 전이 + 취소된 주문의 복구(new/making/done)
+  function canRestore(fromStatus, toStatus) {
+    if (!toStatus || fromStatus === toStatus) return false;
+    if (fromStatus === 'cancelled') return ['new', 'making', 'done'].indexOf(toStatus) !== -1;
+    return (TRANSITIONS[fromStatus] || []).indexOf(toStatus) !== -1;
+  }
+  // 되돌리기 토스트에 표시할 동작 문구
+  function statusActionLabel(fromStatus, toStatus) {
+    if (toStatus === 'making') return fromStatus === 'new' ? '제조 시작' : '제조중으로 되돌림';
+    if (toStatus === 'done') return fromStatus === 'making' ? '완료 · 호출' : '완료로 복구됨';
+    if (toStatus === 'picked_up') return '수령 완료';
+    if (toStatus === 'cancelled') return '취소됨';
+    if (toStatus === 'new') return '대기로 되돌림';
+    return STATUS_LABEL[toStatus] || String(toStatus);
+  }
 
   // ====== 작은 UI 아이콘 (24px 선 아이콘) ======
   function ic(paths, extra) {
@@ -504,6 +522,10 @@
     chimeCount: 0,
     lastChimeAt: 0,
     nextSupaTry: 0,
+    undoToast: null,        // { orderId, orderNo, name, text, prevStatus }
+    undoTimer: null,
+    prevStatus: {},         // orderId → 직전 상태 (최근 내역 되돌리기용)
+    recentOpen: { picked: false, cancelled: false },
   };
 
   var bc = null;
@@ -621,15 +643,21 @@
     return { ok: true, order: order, rev: s.rev };
   }
 
-  function localPatchOrder(id, status) {
+  function localPatchOrder(id, status, opts) {
+    opts = opts || {};
     var s = localRead();
     var o = s.orders.find(function (x) { return String(x.id) === String(id); });
     if (!o) throw new ApiError(404, '주문을 찾을 수 없습니다.');
     if (o.status === status) return { ok: true, order: o, rev: s.rev };
-    var allowed = TRANSITIONS[o.status] || [];
-    if (allowed.indexOf(status) === -1) throw new ApiError(409, '현재 상태에서는 그 상태로 변경할 수 없습니다.');
+    var allowed = opts.restore ? canRestore(o.status, status) : (TRANSITIONS[o.status] || []).indexOf(status) !== -1;
+    if (!allowed) throw new ApiError(409, '현재 상태에서는 그 상태로 변경할 수 없습니다.');
     var now = new Date().toISOString();
-    if (status === 'done') { o.doneAt = now; o.calledAt = now; }
+    var wasCancelled = o.status === 'cancelled';
+    if (status === 'done') {
+      var called = o.calledAt || now;
+      o.doneAt = called;
+      o.calledAt = called;
+    }
     if (status === 'picked_up') o.pickedUpAt = now;
     if (status === 'new' || status === 'making') { o.doneAt = null; o.calledAt = null; o.pickedUpAt = null; }
     if (status === 'cancelled') {
@@ -639,6 +667,16 @@
         if (m && m.stock !== null && m.stock !== undefined) {
           if (m.stock === 0) m.soldOut = false;
           m.stock += it.qty;
+        }
+      });
+    }
+    if (wasCancelled && status !== 'cancelled') {
+      // 취소했던 주문을 되돌리면 재고를 다시 차감 (재고 관리 중인 메뉴만)
+      o.items.forEach(function (it) {
+        var m = s.menu.find(function (x) { return x.id === it.id; });
+        if (m && m.stock !== null && m.stock !== undefined) {
+          m.stock = Math.max(0, m.stock - it.qty);
+          if (m.stock <= 0) m.soldOut = true;
         }
       });
     }
@@ -692,13 +730,25 @@
     return { ok: true, rev: s.rev, boothName: s.boothName };
   }
 
-  function localReset() {
+  function localResetToday() {
     var s = localRead();
+    var today = todayKst();
+    var before = s.orders.length;
+    s.orders = s.orders.filter(function (o) { return o.day !== today; });
+    var removed = before - s.orders.length;
+    s.counter = { day: today, lastNo: 0 };
+    s.rev += 1;
+    localWrite(s);
+    return { ok: true, count: removed, rev: s.rev };
+  }
+  function localResetAll() {
+    var s = localRead();
+    var removed = s.orders.length;
     s.orders = [];
     s.counter = { day: todayKst(), lastNo: 0 };
     s.rev += 1;
     localWrite(s);
-    return { ok: true, rev: s.rev };
+    return { ok: true, count: removed, rev: s.rev };
   }
 
   // ====== Supabase 설정 · 클라이언트 ======
@@ -868,16 +918,18 @@
     return { ok: true, order: mapOrderRow(ins.data) };
   }
 
-  async function supaPatchOrder(id, status) {
+  async function supaPatchOrder(id, status, opts) {
+    opts = opts || {};
     var client = S.supa;
     if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
     var o = S.state.orders.find(function (x) { return String(x.id) === String(id); });
     if (!o) throw new ApiError(404, '주문을 찾을 수 없습니다.');
     if (o.status === status) return { ok: true };
-    var allowed = TRANSITIONS[o.status] || [];
-    if (allowed.indexOf(status) === -1) throw new ApiError(409, '현재 상태에서는 그 상태로 변경할 수 없습니다.');
+    var allowed = opts.restore ? canRestore(o.status, status) : (TRANSITIONS[o.status] || []).indexOf(status) !== -1;
+    if (!allowed) throw new ApiError(409, '현재 상태에서는 그 상태로 변경할 수 없습니다.');
+    var wasCancelled = o.status === 'cancelled';
     var patch = { status: status };
-    if (status === 'done') patch.called_at = new Date().toISOString();
+    if (status === 'done') patch.called_at = o.calledAt || new Date().toISOString();
     if (status === 'new' || status === 'making') patch.called_at = null;
     var res = await withTimeout(client.from('kiosk_orders').update(patch).eq('id', o.id), 9000);
     if (res.error) throw new ApiError(500, res.error.message || '상태를 변경하지 못했습니다.');
@@ -894,15 +946,69 @@
         }
       }
     }
+    if (wasCancelled && status !== 'cancelled') {
+      // 취소했던 주문을 되돌리면 재고를 다시 차감 (베스트 에포트)
+      for (var j = 0; j < o.items.length; j++) {
+        var it2 = o.items[j];
+        var m2 = (S.state.menu || []).find(function (x) { return x.id === it2.id; });
+        if (m2 && m2.stock !== null && m2.stock !== undefined) {
+          var left = Math.max(0, m2.stock - (Number(it2.qty) || 0));
+          try {
+            await withTimeout(client.from('kiosk_menu').update({ stock: left, sold_out: left <= 0 }).eq('id', m2.id), 7000);
+          } catch (_) {}
+        }
+      }
+    }
     return { ok: true };
   }
 
-  async function supaResetOrders() {
+  async function supaResetToday() {
     var client = S.supa;
     if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
     var res = await withTimeout(client.rpc('reset_kiosk_day', { p_date: todayKst() }), 9000);
     if (res.error) throw new ApiError(500, res.error.message || '초기화하지 못했습니다.');
-    return { ok: true };
+    return { ok: true, count: Number(res.data) || 0 };
+  }
+
+  async function supaResetAll() {
+    var client = S.supa;
+    if (!client) throw new ApiError(0, 'Supabase 연결이 끊어졌습니다.', 'OFFLINE');
+    // 1) 전체 초기화 RPC(reset_all_kiosk_orders)가 있으면 한 번에 비웁니다.
+    var all = await withTimeout(client.rpc('reset_all_kiosk_orders', {}), 9000);
+    if (!all.error) return { ok: true, count: Number(all.data) || 0 };
+    var msg = String(all.error.message || '');
+    var missing = all.error.code === 'PGRST202' || /does not exist|could not find the function|schema cache/i.test(msg);
+    if (!missing) throw new ApiError(500, msg || '전체 기록을 초기화하지 못했습니다.');
+    // 2) 아직 새 RPC가 없는 스키마라면 — 모든 날짜를 모아 reset_kiosk_day 를 날짜별로 호출
+    var dates = {};
+    dates[todayKst()] = true;
+    ((S.state && S.state.orders) || []).forEach(function (o) { if (o.day) dates[o.day] = true; });
+    try {
+      var list = await withTimeout(client.from('kiosk_orders').select('business_date'), 9000);
+      if (!list.error && Array.isArray(list.data)) {
+        list.data.forEach(function (row) { if (row && row.business_date) dates[row.business_date] = true; });
+      }
+    } catch (_) {}
+    var days = Object.keys(dates).sort();
+    var total = 0;
+    for (var i = 0; i < days.length; i++) {
+      var r = await withTimeout(client.rpc('reset_kiosk_day', { p_date: days[i] }), 9000);
+      if (r.error) throw new ApiError(500, r.error.message || '전체 기록을 초기화하지 못했습니다.');
+      total += Number(r.data) || 0;
+    }
+    return { ok: true, count: total };
+  }
+
+  // 전체(숨은 이전 날짜 포함) 주문 수 — 전체 비우기 확인 모달용 (베스트 에포트)
+  async function countAllOrders() {
+    if (S.mode === 'supabase' && S.supa) {
+      try {
+        var res = await withTimeout(S.supa.from('kiosk_orders').select('id'), 9000);
+        if (!res.error && Array.isArray(res.data)) return res.data.length;
+      } catch (_) {}
+      return ((S.state && S.state.orders) || []).length;
+    }
+    try { return localRead().orders.length; } catch (_) { return 0; }
   }
 
   async function supaPutMenu(items) {
@@ -1032,13 +1138,17 @@
     if (S.mode === 'supabase') return supaCreateOrder(payload);
     return localCreateOrder(payload);
   }
-  async function patchOrderStatus(id, status) {
-    if (S.mode === 'supabase') return supaPatchOrder(id, status);
-    return localPatchOrder(id, status);
+  async function patchOrderStatus(id, status, opts) {
+    if (S.mode === 'supabase') return supaPatchOrder(id, status, opts);
+    return localPatchOrder(id, status, opts);
   }
-  async function resetOrders() {
-    if (S.mode === 'supabase') return supaResetOrders();
-    return localReset();
+  async function resetTodayOrders() {
+    if (S.mode === 'supabase') return supaResetToday();
+    return localResetToday();
+  }
+  async function resetAllOrders() {
+    if (S.mode === 'supabase') return supaResetAll();
+    return localResetAll();
   }
   async function putMenu(items) {
     if (S.mode === 'supabase') return supaPutMenu(items);
@@ -1556,13 +1666,14 @@
     } else if (o.status === 'making') {
       actions =
         '<button class="kbtn kbtn-done grow" data-action="order-status" data-id="' + esc(o.id) + '" data-status="done">' + UI.bell + '완료 · 호출</button>' +
-        '<button class="kbtn kbtn-undo sm" data-action="order-status" data-id="' + esc(o.id) + '" data-status="new" aria-label="대기로 되돌리기" title="대기로 되돌리기">' + UI.undo + '</button>' +
+        '<button class="kbtn kbtn-undo sm" data-action="order-status" data-id="' + esc(o.id) + '" data-status="new" aria-label="대기로 되돌리기" title="대기로 되돌리기">← 대기로</button>' +
         '<button class="kbtn kbtn-cancel sm" data-action="order-cancel" data-id="' + esc(o.id) + '">취소</button>';
     } else if (o.status === 'done') {
       actions =
-        '<button class="kbtn kbtn-pickup grow" data-action="order-status" data-id="' + esc(o.id) + '" data-status="picked_up">' + UI.check + '수령 완료</button>' +
-        '<button class="kbtn kbtn-call sm" data-action="recall-order" data-id="' + esc(o.id) + '">' + UI.bell + '재호출</button>' +
-        '<button class="kbtn kbtn-undo sm" data-action="order-status" data-id="' + esc(o.id) + '" data-status="making" aria-label="제조중으로 되돌리기" title="제조중으로 되돌리기">' + UI.undo + '</button>';
+        '<button class="kbtn kbtn-pickup" data-action="order-status" data-id="' + esc(o.id) + '" data-status="picked_up">' + UI.check + '수령 완료</button>' +
+        '<button class="kbtn kbtn-call" data-action="recall-order" data-id="' + esc(o.id) + '">' + UI.bell + '재호출</button>' +
+        '<button class="kbtn kbtn-undo" data-action="order-status" data-id="' + esc(o.id) + '" data-status="making" aria-label="제조중으로 되돌리기" title="제조중으로 되돌리기">← 제조중으로</button>' +
+        '<button class="kbtn kbtn-cancel" data-action="order-cancel" data-id="' + esc(o.id) + '">취소</button>';
     }
     var oldDay = o.day !== S.state.day ? ' · ' + esc(o.day.slice(5)) + ' 주문' : '';
     return (
@@ -1589,16 +1700,73 @@
     );
   }
 
+  function recentRow(o) {
+    var nm = cleanName(o.customerName);
+    var summary = (o.items || []).map(function (it) { return it.name + ' ×' + it.qty; }).join(' · ');
+    var when = o.updatedAt ? kstDateTime(o.updatedAt).slice(11, 16) : '';
+    return (
+      '<div class="recent-row" data-recent-order="' + esc(o.id) + '">' +
+      '  <span class="rr-no">#' + pad3(o.orderNo) + '</span>' +
+      '  <span class="rr-name">' + esc(nm || '이름 없음') + '</span>' +
+      '  <span class="rr-items">' + esc(summary) + '</span>' +
+      '  <span class="rr-meta">' + clampParty(o.partySize) + '명' + (when ? ' · ' + esc(when) : '') + '</span>' +
+      '  <button class="rp-undo" data-action="restore-order" data-id="' + esc(o.id) + '">' + UI.undo + '되돌리기</button>' +
+      '</div>'
+    );
+  }
+
+  function recentPanelHtml(group, title, orders) {
+    var rows = orders.length
+      ? orders.map(recentRow).join('')
+      : '<div class="rp-empty">' + title + ' 내역이 없습니다</div>';
+    return (
+      '<div class="recent-panel" data-recent-panel="' + group + '">' +
+      '  <div class="rp-head"><b>' + title + ' <i>' + orders.length + '</i>건</b><span>되돌리기를 누르면 칸반으로 복구됩니다</span></div>' +
+      '  <div class="rp-list" data-scroll="recent-' + group + '">' + rows + '</div>' +
+      '</div>'
+    );
+  }
+
+  function recentDockHtml(picked, cancelled) {
+    var openP = !!S.recentOpen.picked, openC = !!S.recentOpen.cancelled;
+    var panels = '';
+    if (openP || openC) {
+      panels =
+        '<div class="recent-panels">' +
+        (openP ? recentPanelHtml('picked', '수령 완료', picked) : '') +
+        (openC ? recentPanelHtml('cancelled', '취소', cancelled) : '') +
+        '</div>';
+    }
+    return (
+      '<div class="recent-dock" data-recent-bar>' +
+      '  <div class="recent-strip">' +
+      '    <span class="recent-lead">' + UI.undo + '최근 수령·취소 내역 <em>되돌리기</em></span>' +
+      '    <button class="recent-chip' + (openP ? ' open' : '') + '" data-action="toggle-recent" data-group="picked" aria-expanded="' + (openP ? 'true' : 'false') + '">수령 완료 <b>' + picked.length + '</b>건</button>' +
+      '    <span class="recent-sep">·</span>' +
+      '    <button class="recent-chip' + (openC ? ' open' : '') + '" data-action="toggle-recent" data-group="cancelled" aria-expanded="' + (openC ? 'true' : 'false') + '">취소 <b>' + cancelled.length + '</b>건</button>' +
+      '    <span class="recent-note">펼쳐서 잘못 누른 주문을 되돌릴 수 있어요</span>' +
+      '  </div>' +
+      panels +
+      '</div>'
+    );
+  }
+
   function adminOrdersTab(stats) {
     var st = S.state;
+    var today = st.day;
     var colNew = st.orders.filter(function (o) { return o.status === 'new'; }).sort(function (a, b) { return a.orderNo - b.orderNo; });
     var colMaking = st.orders.filter(function (o) { return o.status === 'making'; }).sort(function (a, b) { return a.orderNo - b.orderNo; });
     var colDone = st.orders.filter(function (o) { return o.status === 'done'; }).sort(function (a, b) { return a.orderNo - b.orderNo; });
+    var picked = st.orders.filter(function (o) { return o.day === today && o.status === 'picked_up'; }).sort(function (a, b) { return b.orderNo - a.orderNo; });
+    var cancelled = st.orders.filter(function (o) { return o.day === today && o.status === 'cancelled'; }).sort(function (a, b) { return b.orderNo - a.orderNo; });
     return (
-      '<div class="kanban">' +
+      '<div class="orders-wrap">' +
+      '  <div class="kanban">' +
       kcol('new', '대기', 'NEW', colNew, '새 주문을 기다리는 중입니다', '') +
       kcol('making', '제조중', 'MAKING', colMaking, '제조 중인 주문이 없습니다', '') +
       kcol('done', '완료', 'DONE', colDone, '호출 중인 주문이 없습니다', '오늘 수령 완료 ' + stats.byStatus.picked_up + '건 · 취소 ' + stats.byStatus.cancelled + '건') +
+      '  </div>' +
+      recentDockHtml(picked, cancelled) +
       '</div>'
     );
   }
@@ -1713,6 +1881,8 @@
     var st = S.state;
     var total = stats.activeCount;
     var avgParty = total ? (Math.round((stats.totalGuests / total) * 10) / 10) : 0;
+    var todayCount = stats.todayOrders.length;
+    var otherCount = Math.max(0, st.orders.length - todayCount);
     var maxItem = 1;
     stats.perItem.forEach(function (it) { if (it.qty > maxItem) maxItem = it.qty; });
     var bars = stats.perItem.length
@@ -1737,6 +1907,16 @@
 
     return (
       '<div class="stats-grid">' +
+      '  <section class="scard reset-card" data-reset-section>' +
+      '    <div class="reset-lead">' +
+      '      <div class="scard-title">' + UI.trash + '기록 초기화 <span class="reset-badge">테스트 기록 초기화</span></div>' +
+      '      <span class="reset-sub">테스트 주문을 지우고 주문번호를 #001부터 다시 시작합니다 · 오늘 주문 <b>' + todayCount + '</b>건' + (otherCount > 0 ? ' · 이전 날짜 <b>' + otherCount + '</b>건' : '') + '</span>' +
+      '    </div>' +
+      '    <div class="reset-actions">' +
+      '      <button class="btn btn-outline" data-action="reset-today">' + UI.refresh + '오늘 주문 초기화</button>' +
+      '      <button class="btn btn-black" data-action="reset-all">' + UI.trash + '전체 주문 기록 비우기</button>' +
+      '    </div>' +
+      '  </section>' +
       '  <section class="scard">' +
       '    <div class="scard-title">' + UI.chart + '오늘 현황 <span class="sub">' + esc(st.day) + ' (KST)</span></div>' +
       '    <div class="scard-body">' +
@@ -1799,13 +1979,12 @@
       '    </div>' +
       '  </section>' +
       '  <section class="scard warn-card">' +
-      '    <div class="scard-title">' + UI.link + '태블릿 주소 · 초기화</div>' +
+      '    <div class="scard-title">' + UI.link + '태블릿 주소 · 관리자 종료</div>' +
       '    <div class="scard-body">' +
       '      <div class="url-row"><span class="u-lbl">서브 태블릿</span><code>' + esc(subUrl()) + '</code><button class="btn btn-soft" data-action="copy-url" data-target="sub">' + UI.copy + '복사</button></div>' +
       '      <div class="url-row"><span class="u-lbl">메인 태블릿</span><code>' + esc(adminUrl()) + '</code><button class="btn btn-soft" data-action="copy-url" data-target="admin">' + UI.copy + '복사</button></div>' +
       '      <p class="field-hint">두 태블릿 모두 같은 주소를 열면 실시간으로 동기화됩니다.</p>' +
       '      <div class="danger-row">' +
-      '        <button class="btn btn-danger-ghost" data-action="reset-orders">' + UI.trash + '오늘 주문 초기화</button>' +
       '        <button class="btn btn-outline" data-action="lock-admin">' + UI.power + '관리자 종료</button>' +
       '      </div>' +
       '    </div>' +
@@ -1903,10 +2082,15 @@
 
   // ====== 렌더: 모달 · 토스트 ======
   function confirmDialog(m) {
+    var countHtml = '';
+    if (m.count !== undefined && m.count !== null) {
+      countHtml = '<div class="sheet-count" data-reset-count><span>' + esc(m.countLabel || '삭제될 주문') + '</span><b>' + m.count + '건</b></div>';
+    }
     return (
       '<div class="modal-overlay" data-action="overlay-close">' +
       '  <div class="sheet" role="alertdialog" aria-modal="true" aria-label="확인">' +
       '    <div class="sheet-title">' + esc(m.title) + '</div>' +
+      countHtml +
       '    <p class="sheet-msg">' + esc(m.message) + '</p>' +
       '    <div class="sheet-actions">' +
       '      <button class="btn btn-cancel" data-action="close-modal">' + esc(m.cancelLabel || '닫기') + '</button>' +
@@ -1926,8 +2110,32 @@
 
   function renderToast() {
     var root = document.getElementById('toast-root');
-    if (!S.toast) { root.innerHTML = ''; return; }
-    root.innerHTML = '<div class="toast' + (S.toast.isError ? ' error' : '') + '">' + (S.toast.isError ? UI.alert : UI.check) + '<span>' + esc(S.toast.message) + '</span></div>';
+    if (!S.toast && !S.undoToast) { root.innerHTML = ''; return; }
+    var html = '';
+    if (S.undoToast) {
+      html += '<div class="undo-toast" data-undo-toast role="status">' + UI.undo + '<span>' + esc(S.undoToast.text) + '</span><button class="undo-btn" data-action="undo-last">되돌리기</button></div>';
+    }
+    if (S.toast) {
+      html += '<div class="toast' + (S.toast.isError ? ' error' : '') + '">' + (S.toast.isError ? UI.alert : UI.check) + '<span>' + esc(S.toast.message) + '</span></div>';
+    }
+    root.innerHTML = html;
+  }
+  function clearUndoToast() {
+    if (S.undoTimer) { clearTimeout(S.undoTimer); S.undoTimer = null; }
+    if (S.undoToast) { S.undoToast = null; renderToast(); }
+  }
+  function showUndoToast(order, prevStatus, nextStatus) {
+    var nm = cleanName(order.customerName || '');
+    S.undoToast = {
+      orderId: String(order.id),
+      orderNo: order.orderNo,
+      name: nm,
+      prevStatus: prevStatus,
+      text: '#' + pad3(order.orderNo) + (nm ? ' ' + nm : '') + ' ' + statusActionLabel(prevStatus, nextStatus),
+    };
+    if (S.undoTimer) clearTimeout(S.undoTimer);
+    S.undoTimer = setTimeout(function () { S.undoTimer = null; S.undoToast = null; renderToast(); }, UNDO_TOAST_MS);
+    renderToast();
   }
   function toast(message, isError) {
     S.toast = { message: message, isError: !!isError };
@@ -2040,6 +2248,7 @@
     S.partyFrom = 'welcome';
     S.pin.input = '';
     S.pin.error = '';
+    clearUndoToast();
     if (!silent) toast('관리자 모드를 종료했습니다');
     render();
   }
@@ -2189,12 +2398,68 @@
     render();
   }
 
-  async function changeOrderStatus(id, status) {
+  async function changeOrderStatus(id, status, opts) {
+    opts = opts || {};
+    var o = S.state.orders.find(function (x) { return String(x.id) === String(id); });
+    if (!o) return;
+    if (o.status === status) return;
+    var prev = o.status;
     try {
-      await patchOrderStatus(id, status);
+      await patchOrderStatus(id, status, opts);
       await refreshState(false);
+      S.prevStatus[String(id)] = prev;
+      if (!opts.noUndoToast) showUndoToast(o, prev, status);
     } catch (e) {
       toast((e && e.message) || '상태를 변경하지 못했습니다', true);
+      await refreshState(true);
+    }
+  }
+
+  // 직전 상태 변경 되돌리기 (되돌리기 토스트 → 정확히 직전 상태로)
+  async function undoLast() {
+    var u = S.undoToast;
+    if (!u) return;
+    clearUndoToast();
+    var o = S.state.orders.find(function (x) { return String(x.id) === u.orderId; });
+    if (!o) { toast('주문을 찾을 수 없습니다', true); return; }
+    var cur = o.status;
+    try {
+      await patchOrderStatus(u.orderId, u.prevStatus, { restore: true });
+      await refreshState(false);
+      S.prevStatus[u.orderId] = cur;
+      toast('#' + pad3(u.orderNo) + (u.name ? ' ' + u.name : '') + ' 되돌리기 완료');
+    } catch (e) {
+      toast((e && e.message) || '되돌리지 못했습니다', true);
+      await refreshState(true);
+    }
+  }
+
+  function toggleRecent(group) {
+    if (group !== 'picked' && group !== 'cancelled') return;
+    S.recentOpen[group] = !S.recentOpen[group];
+    render();
+  }
+
+  // 최근 수령·취소 내역에서 되돌리기: 수령 완료 → 완료, 취소 → (기록된 직전 상태 또는 대기)
+  async function restoreOrder(id) {
+    var o = S.state.orders.find(function (x) { return String(x.id) === String(id); });
+    if (!o) return;
+    var target = null;
+    if (o.status === 'picked_up') target = 'done';
+    else if (o.status === 'cancelled') {
+      var prev = S.prevStatus[String(id)];
+      target = (prev && ['new', 'making', 'done'].indexOf(prev) !== -1) ? prev : 'new';
+    }
+    if (!target) return;
+    var from = o.status;
+    try {
+      await patchOrderStatus(id, target, { restore: true });
+      await refreshState(false);
+      S.prevStatus[String(id)] = from;
+      if (S.undoToast && S.undoToast.orderId === String(id)) clearUndoToast();
+      toast('#' + pad3(o.orderNo) + (o.customerName ? ' ' + cleanName(o.customerName) : '') + ' ' + (RESTORE_LABEL[target] || target) + '로 되돌렸습니다');
+    } catch (e) {
+      toast((e && e.message) || '되돌리지 못했습니다', true);
       await refreshState(true);
     }
   }
@@ -2236,19 +2501,53 @@
       S.menuDraft = draft.filter(function (d) { return d._key !== action.key; });
       S.menuDirty = draftDiffCount() > 0;
       render();
-    } else if (action.type === 'reset-orders') {
-      await doReset();
+    } else if (action.type === 'reset-today') {
+      await doReset('today', action.count);
+    } else if (action.type === 'reset-all') {
+      await doReset('all', action.count);
     }
   }
 
-  async function doReset() {
+  function askResetToday() {
+    var st = S.state;
+    var n = st.orders.filter(function (o) { return o.day === st.day; }).length;
+    S.modal = {
+      kind: 'confirm', tone: 'dark',
+      title: '오늘 주문 기록을 초기화할까요?',
+      count: n, countLabel: '삭제될 오늘 주문',
+      message: '오늘 주문 ' + n + '건을 삭제하고 주문번호를 #001부터 다시 시작합니다. 이전 날짜의 기록은 그대로 남으며, 삭제한 오늘 기록은 되돌릴 수 없습니다.',
+      confirmLabel: '오늘 ' + n + '건 초기화', cancelLabel: '취소',
+      action: { type: 'reset-today', count: n },
+    };
+    renderModal();
+  }
+
+  async function askResetAll() {
+    var total = await countAllOrders();
+    S.modal = {
+      kind: 'confirm', tone: 'dark',
+      title: '전체 주문 기록을 모두 비울까요?',
+      count: total, countLabel: '삭제될 전체 주문',
+      message: '이전 날짜를 포함한 모든 주문 기록 ' + total + '건을 삭제하고 오늘 주문번호를 #001부터 다시 시작합니다. 테스트 데이터가 모두 사라지며 되돌릴 수 없습니다.',
+      confirmLabel: '전체 ' + total + '건 비우기', cancelLabel: '취소',
+      action: { type: 'reset-all', count: total },
+    };
+    renderModal();
+  }
+
+  async function doReset(scope, planned) {
     try {
-      await resetOrders();
-      await refreshState(false);
-      toast('오늘 주문을 초기화했습니다 · 다음 주문은 #001부터');
+      var res = scope === 'all' ? await resetAllOrders() : await resetTodayOrders();
+      var n = (res && res.count !== undefined && res.count !== null) ? res.count : (Number(planned) || 0);
+      clearUndoToast();
+      S.prevStatus = {};
+      S.recentOpen = { picked: false, cancelled: false };
+      await refreshState(true);
+      toast(n + '건 초기화 완료 · 다음 주문 #001');
       render();
     } catch (e) {
       toast((e && e.message) || '초기화하지 못했습니다', true);
+      await refreshState(true);
     }
   }
 
@@ -2623,6 +2922,15 @@
       case 'recall-order':
         recallOrder(el.getAttribute('data-id'));
         break;
+      case 'undo-last':
+        undoLast();
+        break;
+      case 'restore-order':
+        restoreOrder(el.getAttribute('data-id'));
+        break;
+      case 'toggle-recent':
+        toggleRecent(el.getAttribute('data-group'));
+        break;
       case 'toggle-soldout':
         onToggleSoldout(el.getAttribute('data-key'));
         break;
@@ -2658,15 +2966,11 @@
       case 'copy-url':
         copyUrl(el.getAttribute('data-target'));
         break;
-      case 'reset-orders':
-        S.modal = {
-          kind: 'confirm', tone: 'danger',
-          title: '오늘 주문을 모두 초기화할까요?',
-          message: '오늘 주문 내역이 삭제되고 주문번호가 #001부터 다시 시작됩니다. 되돌릴 수 없습니다.',
-          confirmLabel: '초기화', cancelLabel: '취소',
-          action: { type: 'reset-orders' },
-        };
-        renderModal();
+      case 'reset-today':
+        askResetToday();
+        break;
+      case 'reset-all':
+        askResetAll();
         break;
       case 'lock-admin':
         lockAdmin(false);
@@ -2840,6 +3144,8 @@
         adminPinSet: !!S.adminPin, modal: S.modal ? S.modal.kind : null, menuDirty: S.menuDirty,
         nameError: !!S.nameError, chimeCount: S.chimeCount || 0, lastChimeAt: S.lastChimeAt || 0,
         soundOn: !!S.soundOn, supaSource: activeCfg().source,
+        undoOpen: !!S.undoToast, undoText: S.undoToast ? S.undoToast.text : '',
+        recentOpen: { picked: !!S.recentOpen.picked, cancelled: !!S.recentOpen.cancelled },
       };
     },
     getConfig: function () { return activeCfg(); },

@@ -90,6 +90,10 @@ def shot(page, name, keep_toast=False):
             page.wait_for_function("() => !document.querySelector('.toast')", timeout=4500)
         except Exception:
             pass
+        try:
+            page.wait_for_function("() => !document.querySelector('.undo-toast')", timeout=9500)
+        except Exception:
+            pass
     settle(page)
     path = OUT / name
     page.screenshot(path=str(path))
@@ -211,6 +215,13 @@ def run_static():
     check("로컬 모드 · Supabase 미연결" in app_src and "Supabase 실시간 연동" in app_src, "동기화 배지 문구 2종 존재")
     check("postgres_changes" in app_src and "kiosk_orders" in app_src and "kiosk_menu" in app_src, "Realtime postgres_changes 구독 코드")
     check("next_order_number" in app_src and "reset_kiosk_day" in app_src, "RPC(next_order_number·reset_kiosk_day) 호출 코드")
+    # --- v3: 기록 초기화 강화 · 주문 되돌리기(Undo) ---
+    for snippet in ("기록 초기화", "테스트 기록 초기화", "오늘 주문 초기화", "전체 주문 기록 비우기", "data-action=\"reset-today\"", "data-action=\"reset-all\"", "reset_all_kiosk_orders", "countAllOrders", "sheet-count", "건 초기화 완료 · 다음 주문 #001"):
+        check(snippet in app_src, f"app.js v3 초기화 코드: {snippet[:40]}")
+    for snippet in ("undo-toast", "data-action=\"undo-last\"", "data-action=\"restore-order\"", "toggle-recent", "← 대기로", "← 제조중으로", "최근 수령·취소 내역", "되돌리기", "canRestore", "statusActionLabel"):
+        check(snippet in app_src, f"app.js v3 되돌리기 코드: {snippet[:40]}")
+    check("recentOpen" in app_src and "prevStatus" in app_src, "최근 수령·취소 내역 상태 추적 코드")
+    check("grid-column: 1 / -1" in css_src and ".reset-card" in css_src and ".undo-toast" in css_src and ".recent-panel" in css_src, "styles.css: 기록 초기화 밴드 · 되돌리기 토스트 · 최근 내역 스타일")
     check("ARPHA" not in app_src.upper() and "confirmOrderSheet" not in app_src and "open-confirm" not in app_src, "주문 확인 시트(모달) 제거됨 — 바로 접수")
     check("수파" not in app_src and "supa-url" in app_src and "supa-key" in app_src and "supa-test" in app_src and "supa-disconnect" in app_src, "관리자 Supabase 설정 UI(입력·연결 테스트·연결 해제)")
     check("주문자 이름" in app_src and "이름을 입력해 주세요!" in app_src, "주문자 이름 필수 입력·오류 문구")
@@ -250,6 +261,9 @@ def run_static():
         "create or replace function public.next_order_number(p_date text)",
         "on conflict (business_date) do update",
         "create or replace function public.reset_kiosk_day(p_date text)",
+        "create or replace function public.reset_all_kiosk_orders()",
+        "grant execute on function public.reset_all_kiosk_orders() to anon, authenticated",
+        "delete from public.kiosk_orders;\n  get diagnostics v_count = row_count;",
         "enable row level security",
         "create policy kiosk_orders_select",
         "create policy kiosk_orders_insert",
@@ -541,7 +555,7 @@ def run_local(browser):
     check(sub_chime0 >= 1, f"완료 안내 시 서브에서도 띵동 재생 (chimeCount {sub_chime0})")
     sub.wait_for_selector("[data-countdown-text]", timeout=4000)
     check("처음 화면으로 돌아갑니다" in sub.inner_text("[data-countdown-text]"), "완료 후 8초 자동 복귀 카운트다운 표시")
-    shot(admin, "admin-orders-done.png")
+    shot(admin, "admin-orders-done.png", keep_toast=True)
 
     admin.click('.kcol-done .kcard [data-action="recall-order"]')
     admin.wait_for_selector(".toast", timeout=3000)
@@ -721,8 +735,19 @@ def run_local(browser):
     lines_txt = admin.inner_text(".stats-grid").replace("\n", " ")
     check("총 배부 수량 5개" in lines_txt.replace("  ", " ") or "5개" in lines_txt, "총 배부 수량 5개 (3+1+1)")
     check("총 방문 인원 (주문 기준) 9명" in lines_txt or "9명" in lines_txt, "총 방문 인원 9명 (3+2+4)")
-    bar_txt = admin.inner_text(".scard:nth-child(2)")
+    bar_txt = admin.locator(".scard", has_text="메뉴별 주문 수량").first.inner_text()
     check("아이스티" in bar_txt and "2개" in bar_txt and "뻥튀기" in bar_txt, "메뉴별 주문 수량 바 차트")
+    # --- 기록 초기화 밴드 (v3) ---
+    band = admin.locator(".reset-card")
+    check(band.count() == 1 and admin.evaluate("() => document.querySelector('.stats-grid').firstElementChild.classList.contains('reset-card')"), "기록 초기화 밴드가 통계·설정 첫 번째 카드")
+    band_box = band.bounding_box()
+    check(band_box is not None and band_box["y"] < 220 and band_box["y"] + band_box["height"] < 800, f"기록 초기화 밴드가 스크롤 없이 최상단에 보임 (y={band_box['y']:.0f})")
+    band_txt = " ".join(band.inner_text().split())
+    check("기록 초기화" in band_txt and "테스트 기록 초기화" in band_txt, "밴드 제목 = '기록 초기화 · 테스트 기록 초기화'", band_txt[:80])
+    check("오늘 주문 3건" in band_txt, "밴드에 오늘 주문 3건 표시", band_txt[:100])
+    check("오늘 주문 초기화" in band.locator('[data-action="reset-today"]').inner_text() and "전체 주문 기록 비우기" in band.locator('[data-action="reset-all"]').inner_text(), "두 초기화 버튼(오늘 / 전체) 노출")
+    check(band.locator('[data-action="reset-all"]').evaluate("el => getComputedStyle(el).backgroundColor") == "rgb(0, 0, 0)", "전체 비우기 버튼 = 검정(빨강 없음)")
+    check(admin.locator('.warn-card [data-action="reset-today"], .warn-card [data-action="reset-all"]').count() == 0 and "관리자 종료" in admin.inner_text(".warn-card") and "태블릿 주소 · 관리자 종료" in admin.inner_text(".warn-card"), "하단 카드는 '태블릿 주소 · 관리자 종료'만 유지")
     check("포장" not in admin.inner_text(".stats-grid") and "매출" not in admin.inner_text(".stats-grid"), "통계 탭에 포장하기·매출 없음")
     check(admin.locator('[data-action="export-csv"]').count() == 0 and "CSV" not in admin.inner_text(".view-admin"), "CSV 버튼·문구 완전 제거")
     check(admin.locator(".supa-card").count() == 1, "관리자 설정에 Supabase 연동 카드")
@@ -774,17 +799,78 @@ def run_local(browser):
     admin.wait_for_selector(".view-admin", timeout=6000)
     check(True, "새 PIN 4321로 관리자 모드 진입")
 
-    # --- 오늘 주문 초기화 → #001 재시작 ---
-    print("\n[L15] 오늘 주문 초기화 · 주문번호 #001 재시작 · 관리자 종료")
+    # --- 기록 초기화 강화 (v3) ---
+    print("\n[L15] 기록 초기화 — 상단 밴드 · 개수 확인 모달 · 오늘/전체 비우기 · #001 재시작")
+    # 화면에 보이지 않는 이전 날짜 기록 2건을 로컬 저장소에 심어 전체 비우기 검증
+    seeded = admin.evaluate("""() => {
+        const k = 'festival-kiosk-v2';
+        const s = JSON.parse(localStorage.getItem(k));
+        const mk = (no, day, status, name) => ({
+            id: 'ord_old_' + no, orderNo: no, day, partySize: 2, party_size: 2, customerName: name,
+            status, items: [{ id: 'icetea', name: '아이스티', qty: 1 }], totalQty: 1, totalPrice: 0,
+            createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+            doneAt: null, calledAt: null, pickedUpAt: null,
+        });
+        s.orders.push(mk(9, '2026-12-29', 'cancelled', '어제취소'));
+        s.orders.push(mk(10, '2026-12-29', 'picked_up', '어제수령'));
+        s.rev += 1;
+        localStorage.setItem(k, JSON.stringify(s));
+        return s.orders.length;
+    }""")
+    check(seeded == 5, "로컬 저장소에 오늘 3건 + 이전 날짜 2건 = 5건", str(seeded))
+    admin.reload()
+    admin.wait_for_selector(".view-admin", timeout=8000)
     admin.click('[data-action="admin-tab"][data-tab="stats"]')
     admin.wait_for_selector(".stats-grid")
-    admin.click('[data-action="reset-orders"]')
+    # PIN 변경(4321) 후 잠긴 호출 현황판을 새 PIN으로 다시 열어 둠
+    if board.locator(".view-pin").count() > 0:
+        press_pin(board, "4321")
+        board.wait_for_selector(".view-board", timeout=6000)
+    board.wait_for_function("() => document.querySelectorAll('.bp-num').length > 0", timeout=5000)
+    check(True, "초기화 전 호출 현황판에 주문 타일 표시")
+    board_tiles_before = board.locator(".bp-num").count()
+
+    # 오늘 주문 초기화 → 모달에 3건 표시 → 오늘만 삭제 + 카운터 0
+    admin.click('[data-action="reset-today"]')
     admin.wait_for_selector(".modal-overlay .sheet")
-    check("오늘 주문을 모두 초기화할까요?" in admin.inner_text(".sheet-title"), "초기화 확인 모달 표시")
+    check("오늘 주문 기록을 초기화할까요?" in admin.inner_text(".sheet-title"), "오늘 초기화 확인 모달 표시")
+    cnt = " ".join(admin.inner_text(".sheet-count").split())
+    check(cnt == "삭제될 오늘 주문 3건", "모달에 삭제될 오늘 주문 3건 표시", cnt)
+    check("3건" in admin.inner_text(".sheet-msg"), "모달 안내문에 '3건' 포함", admin.inner_text(".sheet-msg"))
+    mstyle = admin.evaluate("""() => { const b = document.querySelector('.sheet-actions .btn-dark, .sheet-actions .btn-confirm'); const cs = getComputedStyle(b); return { bg: cs.backgroundColor, color: cs.color, title: getComputedStyle(document.querySelector('.sheet-title')).color }; }""")
+    check(mstyle["bg"] == "rgb(0, 0, 0)" and mstyle["color"] == "rgb(255, 255, 255)" and mstyle["title"] == "rgb(0, 0, 0)", "초기화 모달 = 검정/흰색 모노크롬 (빨강 없음)", str(mstyle))
     admin.click('[data-action="confirm-modal"]')
     wait_state(admin, "st.orders.length === 0")
-    wait_text(admin, ".toast", "초기화했습니다", timeout=4000)
-    check(admin.inner_text(".kpi.k-orders .k-val").replace("\n", "") == "0건", "초기화 후 오늘 주문 0건")
+    wait_text(admin, ".toast", "3건 초기화 완료 · 다음 주문 #001", timeout=4000)
+    check(True, "토스트 '3건 초기화 완료 · 다음 주문 #001'")
+    check(admin.inner_text(".kpi.k-orders .k-val").replace("\n", "") == "0건", "오늘 초기화 후 오늘 주문 0건")
+    after_today = admin.evaluate("""() => { const s = JSON.parse(localStorage.getItem('festival-kiosk-v2')); return { n: s.orders.length, days: s.orders.map(o => o.day), lastNo: s.counter.lastNo, day: s.counter.day }; }""")
+    check(after_today["n"] == 2 and all(d == "2026-12-29" for d in after_today["days"]), "오늘 초기화는 오늘 기록만 삭제 · 이전 날짜 2건 유지", str(after_today))
+    check(after_today["lastNo"] == 0 and after_today["day"] == today_kst(), "오늘 주문번호 카운터 0으로 리셋 (#001 재시작)", str(after_today))
+    board.wait_for_function("() => document.querySelectorAll('.bp-num').length === 0", timeout=6000)
+    check(True, f"호출 현황판도 즉시 비워짐 (초기화 전 {board_tiles_before}개 타일 → 0개 · BroadcastChannel 동기화)")
+
+    # 전체 주문 기록 비우기 → 숨은 이전 날짜 2건까지 모달에 표시 → 전부 삭제
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    admin.click('[data-action="reset-all"]')
+    admin.wait_for_selector(".modal-overlay .sheet", timeout=5000)
+    check("전체 주문 기록을 모두 비울까요?" in admin.inner_text(".sheet-title"), "전체 비우기 확인 모달 표시")
+    cnt = " ".join(admin.inner_text(".sheet-count").split())
+    check(cnt == "삭제될 전체 주문 2건", "화면에 없던 이전 날짜 2건까지 모달에 표시", cnt)
+    check("2건" in admin.inner_text(".sheet-msg"), "전체 비우기 안내문에 '2건' 포함")
+    admin.click('[data-action="confirm-modal"]')
+    wait_text(admin, ".toast", "2건 초기화 완료 · 다음 주문 #001", timeout=4000)
+    after_all = admin.evaluate("""() => { const s = JSON.parse(localStorage.getItem('festival-kiosk-v2')); return { n: s.orders.length, lastNo: s.counter.lastNo }; }""")
+    check(after_all["n"] == 0 and after_all["lastNo"] == 0, "전체 비우기 → localStorage 주문 0건 · 카운터 0", str(after_all))
+
+    # 초기화 후 첫 주문은 다시 #001
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
     sub.click(".cta-primary")
     sub.wait_for_selector(".view-party")
     sub.click('[data-action="confirm-party"]')
@@ -795,12 +881,194 @@ def run_local(browser):
     sub.wait_for_selector(".view-complete", timeout=8000)
     wait_text(sub, "[data-order-no]", "#001")
     check("한지민" in sub.inner_text("[data-complete-meta]"), "초기화 후 다음 주문은 다시 #001 (한지민)")
+    wait_state(admin, "st.orders.length === 1 && st.orders[0].orderNo === 1 && st.orders[0].customerName === '한지민'")
+    check(True, "관리자 상태에도 #001 한지민 즉시 반영 (BroadcastChannel)")
+
     admin.click('[data-action="lock-admin"]')
     admin.wait_for_selector(".view-welcome")
     check(True, "관리자 종료 → 환영 화면 복귀")
     admin.goto(BASE + "/?mode=admin")
     admin.wait_for_selector(".view-pin", timeout=8000)
     check(True, "관리자 종료 후 새로고침 시 PIN 잠금")
+
+    # --- 주문 취소 · 되돌리기 (v3) ---
+    print("\n[L16] 주문 되돌리기 — 되돌리기 토스트 · ← 대기로/← 제조중으로 · 최근 수령·취소 내역")
+    press_pin(admin, "4321")
+    admin.wait_for_selector(".view-admin", timeout=8000)
+    admin.wait_for_selector('.kcol-new .kcard:has-text("#001")', timeout=6000)
+
+    def local_order(no):
+        return admin.evaluate("(no) => JSON.parse(localStorage.getItem('festival-kiosk-v2')).orders.find(o => o.orderNo === no)", no)
+
+    # (1) 제조 시작 → 되돌리기 토스트 → 대기 복귀 (새 주문 띵동 없음)
+    chime0 = get_ui(admin)["chimeCount"]
+    admin.click('.kcol-new .kcard [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    admin.wait_for_selector(".undo-toast", timeout=3000)
+    utxt = " ".join(admin.inner_text(".undo-toast").split())
+    check("#001 한지민 제조 시작" in utxt and "되돌리기" in utxt, "제조 시작 → 되돌리기 토스트 '#001 한지민 제조 시작'", utxt)
+    ust = admin.evaluate("""() => { const t = document.querySelector('.undo-toast'); const b = document.querySelector('.undo-toast .undo-btn'); const cs = getComputedStyle(t); const bs = getComputedStyle(b); return { bg: cs.backgroundColor, color: cs.color, bbg: bs.backgroundColor, bcolor: bs.color, pe: cs.pointerEvents, bpe: bs.pointerEvents, label: b.innerText.trim() }; }""")
+    check(ust["bg"] == "rgb(0, 0, 0)" and ust["color"] == "rgb(255, 255, 255)", "되돌리기 토스트 = 검정 바탕 · 흰 글씨", str(ust))
+    check(ust["label"] == "되돌리기" and ust["bpe"] == "auto" and ust["pe"] == "auto", "토스트 안 '되돌리기' 버튼 클릭 가능", str(ust))
+    admin.wait_for_timeout(1200)
+    check(admin.locator(".undo-toast").count() == 1 and get_ui(admin)["undoOpen"] is True, "되돌리기 토스트가 잠시 유지됨")
+    admin.click('.undo-toast [data-action="undo-last"]')
+    admin.wait_for_selector(".kcol-new .kcard", timeout=6000)
+    check(admin.locator(".undo-toast").count() == 0 and get_ui(admin)["undoOpen"] is False, "되돌리기 클릭 → 토스트 닫힘")
+    wait_text(admin, ".toast", "되돌리기 완료", timeout=3000)
+    o = local_order(1)
+    check(o["status"] == "new", "되돌리기 → 주문 상태 대기(new)로 복원", str(o.get("status")))
+    check(get_ui(admin)["chimeCount"] == chime0, "되돌려 대기로 돌아와도 새 주문 띵동 없음", str(get_ui(admin)["chimeCount"]))
+
+    # (2) 제조중 카드 버튼: 완료 · 호출 / ← 대기로 / 취소
+    admin.click('.kcol-new .kcard [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    mbtns = [t.strip() for t in admin.locator('.kcol-making .kcard .kcard-actions button').all_inner_texts()]
+    check(any("완료 · 호출" in t for t in mbtns) and any("← 대기로" in t for t in mbtns) and any(t == "취소" for t in mbtns), "제조중 카드 버튼 = 완료 · 호출 / ← 대기로 / 취소", str(mbtns))
+    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="new"]')
+    admin.wait_for_selector(".kcol-new .kcard", timeout=6000)
+    check(admin.locator(".kcol-making .kcard").count() == 0 and local_order(1)["status"] == "new", "← 대기로 → 대기 열로 복귀")
+
+    # (3) 완료 카드 버튼: 수령 완료 / 재호출 / ← 제조중으로 / 취소
+    admin.click('.kcol-new .kcard [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="done"]')
+    admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
+    dbtns = [t.strip() for t in admin.locator('.kcol-done .kcard .kcard-actions button').all_inner_texts()]
+    check(any("수령 완료" in t for t in dbtns) and any("재호출" in t for t in dbtns) and any("← 제조중으로" in t for t in dbtns) and any(t == "취소" for t in dbtns), "완료 카드 버튼 = 수령 완료 / 재호출 / ← 제조중으로 / 취소", str(dbtns))
+    admin.click('.kcol-done .kcard [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    check(admin.locator(".kcol-done .kcard").count() == 0 and local_order(1)["status"] == "making", "← 제조중으로 → 제조중 열로 복귀")
+    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="done"]')
+    admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
+
+    # (4) 완료 → 취소 → 토스트 되돌리기 → 완료 복원 (calledAt 유지)
+    o = local_order(1)
+    called_before = o["calledAt"]
+    check(o["status"] == "done" and bool(called_before), "완료 상태 · calledAt 기록됨", str(o.get("calledAt")))
+    admin.click('.kcol-done .kcard [data-action="order-cancel"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
+    wait_text(admin, ".undo-toast", "#001 한지민 취소됨", timeout=3000)
+    check(local_order(1)["status"] == "cancelled", "완료 카드 취소 → 상태 cancelled")
+    admin.click('.undo-toast [data-action="undo-last"]')
+    admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
+    o = local_order(1)
+    check(o["status"] == "done" and o["calledAt"] == called_before, "취소 되돌리기 → 완료(done) 복원 · calledAt 유지", str({k: o.get(k) for k in ("status", "calledAt")}))
+
+    # (5) 완료 → 제조중 → 대기 → 취소 → 되돌리기 토스트 캡처 → 최근 취소 패널에서 되돌리기
+    admin.click('.kcol-done .kcard [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="new"]')
+    admin.wait_for_selector(".kcol-new .kcard", timeout=6000)
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    chime_cancel = get_ui(admin)["chimeCount"]
+    admin.click('.kcol-new .kcard [data-action="order-cancel"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    check("주문을 취소할까요?" in admin.inner_text(".sheet-title") and "재고" in admin.inner_text(".sheet-msg"), "취소 확인 모달(재고 복구 안내)")
+    admin.click('[data-action="confirm-modal"]')
+    t_cancel = time.time()
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-new .kcard').length === 0", timeout=6000)
+    wait_text(admin, ".undo-toast", "#001 한지민 취소됨", timeout=3000)
+    shot(admin, "admin-undo-toast.png", keep_toast=True)
+    chip_c = admin.locator('.recent-chip[data-group="cancelled"]')
+    chip_c.click()
+    admin.wait_for_selector('.recent-panel[data-recent-panel="cancelled"] .recent-row', timeout=4000)
+    unorm = " ".join(admin.locator('.recent-chip[data-group="picked"]').inner_text().split())
+    cnorm = " ".join(chip_c.inner_text().split())
+    check("".join(unorm.split()) == "수령완료0건" and "".join(cnorm.split()) == "취소1건", "최근 내역 칩: 수령 완료 0건 · 취소 1건", f"{unorm} / {cnorm}")
+    p_txt = " ".join(admin.inner_text('.recent-panel[data-recent-panel="cancelled"]').split())
+    check("#001" in p_txt and "한지민" in p_txt and "아이스티 ×1" in p_txt and "되돌리기" in p_txt, "취소 패널 행: #001 한지민 · 메뉴 · 되돌리기 버튼", p_txt[:120])
+    # 되돌리기 토스트 자동 사라짐 시간 (약 6~8초)
+    admin.wait_for_function("() => !document.querySelector('.undo-toast')", timeout=9500)
+    elapsed = time.time() - t_cancel
+    check(5.0 <= elapsed <= 9.5, f"되돌리기 토스트 자동 사라짐 {elapsed:.1f}초 (약 6~8초 유지)", f"{elapsed:.1f}")
+    admin.click('.recent-panel[data-recent-panel="cancelled"] [data-action="restore-order"]')
+    admin.wait_for_selector(".kcol-new .kcard", timeout=6000)
+    check(local_order(1)["status"] == "new", "취소 패널 되돌리기 → 대기(new) 복귀")
+    wait_text(admin, ".toast", "대기로 되돌렸습니다", timeout=3000)
+    check(get_ui(admin)["chimeCount"] == chime_cancel, "취소→대기 복구 시에도 새 주문 띵동 없음", str(get_ui(admin)["chimeCount"]))
+    check(admin.locator('.recent-panel[data-recent-panel="cancelled"] .recent-row').count() == 0, "복구된 주문은 취소 목록에서 사라짐")
+
+    # (6) 수령 완료 → 최근 수령 완료 패널 되돌리기 → 완료 복귀 + 현황판 호출 타일 복귀
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    admin.click('.kcol-new .kcard [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector(".kcol-making .kcard", timeout=6000)
+    admin.click('.kcol-making .kcard [data-action="order-status"][data-status="done"]')
+    admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
+    board.wait_for_function("() => [...document.querySelectorAll('.bp-num.called')].some(t => t.innerText.includes('#001'))", timeout=6000)
+    check(True, "완료 · 호출 → 현황판에 #001 호출 타일 (BroadcastChannel)")
+    admin.click('.kcol-done .kcard [data-action="order-status"][data-status="picked_up"]')
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
+    check(local_order(1)["status"] == "picked_up", "수령 완료 → 상태 picked_up")
+    board.wait_for_function("() => document.querySelectorAll('.bp-num.called').length === 0", timeout=6000)
+    check(True, "수령 완료 → 호출 현황판에서 호출 타일 사라짐")
+    chip_p = admin.locator('.recent-chip[data-group="picked"]')
+    check("".join(chip_p.inner_text().split()) == "수령완료1건", "칩 '수령 완료 1건' 갱신", chip_p.inner_text())
+    chip_p.click()
+    admin.wait_for_selector('.recent-panel[data-recent-panel="picked"] .recent-row', timeout=4000)
+    pktxt = " ".join(admin.inner_text('.recent-panel[data-recent-panel="picked"]').split())
+    check("#001" in pktxt and "한지민" in pktxt and "되돌리기" in pktxt, "수령 완료 패널에 #001 한지민 + 되돌리기", pktxt[:120])
+    admin.click('.recent-panel[data-recent-panel="picked"] [data-action="restore-order"]')
+    admin.wait_for_selector(".kcol-done .kcard", timeout=6000)
+    o = local_order(1)
+    check(o["status"] == "done" and bool(o["calledAt"]), "수령 완료 되돌리기 → 완료(done) 복귀 · calledAt 유지", str({k: o.get(k) for k in ("status", "calledAt")}))
+    board.wait_for_function("() => [...document.querySelectorAll('.bp-num.called')].some(t => t.innerText.includes('#001'))", timeout=6000)
+    check(True, "복구된 주문이 호출 현황판 '가지러 오세요!'에 다시 표시")
+
+    # (7) 스크린샷용: #002 주문 → 취소, #001 수령 완료 → 두 내역 패널 + 칸반 되돌리기 버튼
+    sub.goto(BASE + "/?mode=sub")
+    sub.wait_for_selector(".view-welcome", timeout=10000)
+    sub.click(".cta-primary")
+    sub.wait_for_selector(".view-party")
+    sub.click('.party-opt[data-party="2"]')
+    sub.click('[data-action="confirm-party"]')
+    sub.wait_for_selector(".view-order")
+    sub.click('.menu-card[data-id="choco"]')
+    sub.fill('[data-input="cart-name"]', "박지영")
+    sub.click(".cart-submit")
+    sub.wait_for_selector(".view-complete", timeout=8000)
+    wait_text(sub, "[data-order-no]", "#002")
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-new .kcard')].some(c => c.innerText.includes('#002'))", timeout=6000)
+    admin.click('.kcol-new .kcard:has-text("#002") [data-action="order-cancel"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => [...document.querySelectorAll('.kcol-new .kcard')].every(c => !c.innerText.includes('#002'))", timeout=6000)
+    # 되돌리기 토스트 사라진 뒤, 패널을 닫고 admin-orders-done.png 촬영 (완료 카드 + 되돌리기 버튼 + 최근 내역 바)
+    admin.wait_for_function("() => !document.querySelector('.undo-toast')", timeout=9500)
+    ui = get_ui(admin)
+    if ui["recentOpen"]["picked"]:
+        admin.click('.recent-chip[data-group="picked"]')
+    if ui["recentOpen"]["cancelled"]:
+        admin.click('.recent-chip[data-group="cancelled"]')
+    strip = " ".join(admin.inner_text("[data-recent-bar] .recent-strip").split())
+    squash = "".join(strip.split())
+    check("최근수령·취소내역" in squash and "수령완료0건" in squash and "취소1건" in squash, "최근 내역 바: 수령 완료 0건 · 취소 1건", strip)
+    check("← 제조중으로" in admin.inner_text('.kcol-done .kcard') and "취소" in admin.inner_text('.kcol-done .kcard'), "완료 카드에 되돌리기·취소 버튼 노출")
+    shot(admin, "admin-orders-done.png")
+    # #001 수령 완료 → 두 패널 모두 행이 있는 최종 최근 내역 스크린샷
+    admin.click('.kcol-done .kcard [data-action="order-status"][data-status="picked_up"]')
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
+    admin.wait_for_function("() => !document.querySelector('.undo-toast')", timeout=9500)
+    if not get_ui(admin)["recentOpen"]["picked"]:
+        admin.click('.recent-chip[data-group="picked"]')
+    if not get_ui(admin)["recentOpen"]["cancelled"]:
+        admin.click('.recent-chip[data-group="cancelled"]')
+    admin.wait_for_selector('.recent-panel[data-recent-panel="picked"] .recent-row', timeout=4000)
+    admin.wait_for_selector('.recent-panel[data-recent-panel="cancelled"] .recent-row', timeout=4000)
+    picked_txt = " ".join(admin.inner_text('.recent-panel[data-recent-panel="picked"]').split())
+    cancelled_txt = " ".join(admin.inner_text('.recent-panel[data-recent-panel="cancelled"]').split())
+    check("#001" in picked_txt and "한지민" in picked_txt and "되돌리기" in picked_txt, "펼친 수령 완료 목록: #001 한지민 + 되돌리기", picked_txt[:120])
+    check("#002" in cancelled_txt and "박지영" in cancelled_txt and "되돌리기" in cancelled_txt, "펼친 취소 목록: #002 박지영 + 되돌리기", cancelled_txt[:120])
+    check_overflow(admin, "관리자 주문 관리(최근 내역 펼침)")
+    shot(admin, "admin-recent-history.png")
 
     # --- 마무리 검증 ---
     check(not errors, "브라우저 JS 예외 없음 (local)", str(errors[:3]))
@@ -1007,15 +1275,25 @@ def run_supabase(browser):
     check(True, "새 PIN 4321로 관리자 진입")
 
     # --- 오늘 주문 초기화 (RPC reset_kiosk_day) ---
-    print("\n[M10] 오늘 주문 초기화 — RPC reset_kiosk_day → 주문·카운터 리셋 → #001 재시작")
+    print("\n[M10] 오늘 주문 초기화 — 상단 밴드 · 개수 모달 · RPC reset_kiosk_day → #001 재시작")
     admin.click('[data-action="admin-tab"][data-tab="stats"]')
     admin.wait_for_selector(".stats-grid")
-    admin.click('[data-action="reset-orders"]')
+    check(admin.evaluate("() => document.querySelector('.stats-grid').firstElementChild.classList.contains('reset-card')"), "Supabase 모드: 기록 초기화 밴드가 통계·설정 최상단")
+    rpc_before = admin.evaluate("() => (window.__mockSupaRpcCalls || []).length")
+    admin.click('[data-action="reset-today"]')
     admin.wait_for_selector(".modal-overlay .sheet")
+    cnt = " ".join(admin.inner_text(".sheet-count").split())
+    check(cnt == "삭제될 오늘 주문 2건", "모달에 삭제될 오늘 주문 2건 표시", cnt)
+    check("2건" in admin.inner_text(".sheet-msg"), "안내문에 2건 포함")
     admin.click('[data-action="confirm-modal"]')
-    admin.wait_for_function("() => JSON.parse(localStorage.getItem('__mock_supa_db__')).kiosk_orders.length === 0", timeout=5000)
+    admin.wait_for_function("() => JSON.parse(localStorage.getItem('__mock_supa_db__')).kiosk_orders.length === 0", timeout=6000)
+    wait_text(admin, ".toast", "2건 초기화 완료 · 다음 주문 #001", timeout=4000)
+    check(True, "토스트 '2건 초기화 완료 · 다음 주문 #001'")
     db = mock_db(admin)
     check(len(db["kiosk_orders"]) == 0 and len(db["kiosk_counters"]) == 0, "kiosk_orders·kiosk_counters 비워짐")
+    calls = admin.evaluate("() => (window.__mockSupaRpcCalls || []).slice(%d)" % rpc_before)
+    check([c["fn"] for c in calls] == ["reset_kiosk_day"] and calls[0]["params"].get("p_date") == today_kst(), "RPC reset_kiosk_day(오늘) 1회 호출", str(calls))
+    wait_state(admin, "st.orders.length === 0")
     sub.click(".cta-primary")
     sub.wait_for_selector(".view-party")
     sub.click('[data-action="confirm-party"]')
@@ -1028,6 +1306,165 @@ def run_supabase(browser):
     check("오하늘" in sub.inner_text("[data-complete-meta]"), "초기화 후 다음 주문 #001 · 오하늘")
     dbo = mock_db(sub)["kiosk_orders"]
     check(len(dbo) == 1 and dbo[0]["order_number"] == 1, "초기화 후 첫 주문번호 1")
+
+    # --- 주문 되돌리기 (Supabase 실시간) ---
+    print("\n[M10b] 주문 되돌리기 — 되돌리기 토스트 · ← 대기로/← 제조중으로 · 최근 내역 → kiosk_orders update + Realtime")
+    # PIN 변경(4321) 후 잠긴 호출 현황판을 새 PIN으로 다시 열어 둠
+    if board.locator(".view-pin").count() > 0:
+        press_pin(board, "4321")
+        board.wait_for_selector(".view-board", timeout=6000)
+    admin.click('[data-action="admin-tab"][data-tab="orders"]')
+    admin.wait_for_selector('.kcol-new .kcard:has-text("#001")', timeout=6000)
+
+    def db_order(no):
+        rows = [o for o in mock_db(admin)["kiosk_orders"] if o["order_number"] == no]
+        return rows[0] if rows else None
+
+    # 1) 제조 시작 → 되돌리기 토스트 → 대기 복원 (새 주문 띵동 없음)
+    chime0 = get_ui(admin)["chimeCount"]
+    admin.click('.kcol-new .kcard:has-text("#001") [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector('.kcol-making .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "making" and row["called_at"] is None, "제조 시작 → kiosk_orders.status=making · called_at null", str({k: row.get(k) for k in ("status", "called_at")}))
+    wait_text(sub, "[data-order-status]", "제조중", timeout=3500)
+    check(True, "Realtime UPDATE → 서브 완료 화면 '제조중' 실시간 반영")
+    wait_text(admin, ".undo-toast", "#001 오하늘 제조 시작", timeout=3000)
+    admin.click('.undo-toast [data-action="undo-last"]')
+    admin.wait_for_selector('.kcol-new .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "new", "되돌리기 토스트 → kiosk_orders.status=new 복원", str(row.get("status")))
+    check(get_ui(admin)["chimeCount"] == chime0, "되돌리기(대기 복귀) 시 새 주문 띵동 없음")
+
+    # 2) 제조중 → ← 대기로
+    admin.click('.kcol-new .kcard:has-text("#001") [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector('.kcol-making .kcard:has-text("#001")', timeout=6000)
+    check("← 대기로" in admin.inner_text('.kcol-making .kcard:has-text("#001") .kcard-actions'), "제조중 카드에 '← 대기로' 버튼")
+    admin.click('.kcol-making .kcard:has-text("#001") [data-action="order-status"][data-status="new"]')
+    admin.wait_for_selector('.kcol-new .kcard:has-text("#001")', timeout=6000)
+    check(db_order(1)["status"] == "new", "← 대기로 → kiosk_orders.status=new")
+
+    # 3) 제조중 → 완료(호출) → ← 제조중으로 → 완료 다시
+    admin.click('.kcol-new .kcard:has-text("#001") [data-status="making"]')
+    admin.wait_for_selector('.kcol-making .kcard:has-text("#001")', timeout=6000)
+    admin.click('.kcol-making .kcard:has-text("#001") [data-status="done"]')
+    admin.wait_for_selector('.kcol-done .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "done" and bool(row["called_at"]), "완료 · 호출 → status=done · called_at 기록")
+    board.wait_for_function("() => [...document.querySelectorAll('.bp-num.called')].some(t => t.innerText.includes('#001') && t.innerText.includes('오하늘'))", timeout=6000)
+    check(True, "Realtime UPDATE → 현황판에 #001 오하늘 호출 타일")
+    done_txt = admin.inner_text('.kcol-done .kcard:has-text("#001") .kcard-actions')
+    check("← 제조중으로" in done_txt and "취소" in done_txt, "완료 카드에 '← 제조중으로' · '취소' 버튼")
+    admin.click('.kcol-done .kcard:has-text("#001") [data-action="order-status"][data-status="making"]')
+    admin.wait_for_selector('.kcol-making .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "making" and row["called_at"] is None, "← 제조중으로 → status=making · called_at null", str({k: row.get(k) for k in ("status", "called_at")}))
+    board.wait_for_function("() => document.querySelectorAll('.bp-num.called').length === 0", timeout=6000)
+    check(True, "현황판 호출 타일 사라짐 (Realtime UPDATE)")
+    admin.click('.kcol-making .kcard:has-text("#001") [data-status="done"]')
+    admin.wait_for_selector('.kcol-done .kcard:has-text("#001")', timeout=6000)
+    check(bool(db_order(1)["called_at"]), "다시 완료 · 호출 → called_at 재기록")
+
+    # 4) 수령 완료 → 최근 수령 완료 패널 되돌리기 → 완료 복귀 + 현황판 복귀
+    called_keep = db_order(1)["called_at"]
+    admin.click('.kcol-done .kcard:has-text("#001") [data-status="picked_up"]')
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
+    check(db_order(1)["status"] == "picked_up", "수령 완료 → kiosk_orders.status=picked_up")
+    admin.click('.recent-chip[data-group="picked"]')
+    admin.wait_for_selector('.recent-panel[data-recent-panel="picked"] .recent-row', timeout=4000)
+    ptxt = " ".join(admin.inner_text('.recent-panel[data-recent-panel="picked"]').split())
+    check("#001" in ptxt and "오하늘" in ptxt and "되돌리기" in ptxt, "수령 완료 패널에 #001 오하늘 + 되돌리기", ptxt[:120])
+    admin.click('.recent-panel[data-recent-panel="picked"] [data-action="restore-order"]')
+    admin.wait_for_selector('.kcol-done .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "done" and row["called_at"] == called_keep, "패널 되돌리기 → status=done · called_at 유지", str({k: row.get(k) for k in ("status", "called_at")}))
+    board.wait_for_function("() => [...document.querySelectorAll('.bp-num.called')].some(t => t.innerText.includes('#001'))", timeout=6000)
+    check(True, "현황판 호출 타일에 #001 다시 표시")
+
+    # 5) 완료 → 취소 → 토스트 되돌리기 → 완료
+    admin.click('.kcol-done .kcard:has-text("#001") [data-action="order-cancel"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
+    check(db_order(1)["status"] == "cancelled", "완료 카드 취소 → kiosk_orders.status=cancelled")
+    wait_text(admin, ".undo-toast", "#001 오하늘 취소됨", timeout=3000)
+    admin.click('.undo-toast [data-action="undo-last"]')
+    admin.wait_for_selector('.kcol-done .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "done" and bool(row["called_at"]), "취소 되돌리기 → status=done · called_at 유지")
+
+    # 6) 완료 → 취소 → 최근 취소 패널 되돌리기 → 완료 복원
+    admin.click('.kcol-done .kcard:has-text("#001") [data-action="order-cancel"]')
+    admin.wait_for_selector(".modal-overlay .sheet")
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => document.querySelectorAll('.kcol-done .kcard').length === 0", timeout=6000)
+    admin.click('.recent-chip[data-group="cancelled"]')
+    admin.wait_for_selector('.recent-panel[data-recent-panel="cancelled"] .recent-row', timeout=4000)
+    ctxt = " ".join(admin.inner_text('.recent-panel[data-recent-panel="cancelled"]').split())
+    check("#001" in ctxt and "오하늘" in ctxt and "되돌리기" in ctxt, "취소 패널에 #001 오하늘 + 되돌리기", ctxt[:120])
+    admin.click('.recent-panel[data-recent-panel="cancelled"] [data-action="restore-order"]')
+    admin.wait_for_selector('.kcol-done .kcard:has-text("#001")', timeout=6000)
+    row = db_order(1)
+    check(row["status"] == "done" and bool(row["called_at"]), "취소 패널 되돌리기 → 추적된 직전 상태(완료) 복원")
+
+    # --- 전체 주문 기록 비우기 (새 RPC 없음 → reset_kiosk_day 날짜별 폴백) ---
+    print("\n[M10c] 전체 주문 기록 비우기 — 새 RPC 미존재 시 reset_kiosk_day 날짜별 폴백 · 숨은 이전 날짜까지 삭제")
+    seeded = admin.evaluate("""() => {
+        const k = '__mock_supa_db__';
+        const d = JSON.parse(localStorage.getItem(k));
+        const now = new Date().toISOString();
+        const base = { party_size: 2, customer_name: '어제손님', items: [{ id: 'icetea', name: '아이스티', qty: 1 }], created_at: now, updated_at: now, called_at: null };
+        d.kiosk_orders.push(Object.assign({}, base, { id: d.nextOrderId++, order_number: 5, business_date: '2026-12-29', status: 'picked_up', customer_name: '어제수령' }));
+        d.kiosk_orders.push(Object.assign({}, base, { id: d.nextOrderId++, order_number: 6, business_date: '2026-12-29', status: 'cancelled', customer_name: '어제취소' }));
+        localStorage.setItem(k, JSON.stringify(d));
+        return d.kiosk_orders.length;
+    }""")
+    check(seeded == 3, "mock DB에 오늘 1건 + 이전 날짜(숨은) 2건 = 3건", str(seeded))
+    admin.click('[data-action="admin-tab"][data-tab="stats"]')
+    admin.wait_for_selector(".stats-grid")
+    rpc_before = admin.evaluate("() => (window.__mockSupaRpcCalls || []).length")
+    admin.click('[data-action="reset-all"]')
+    admin.wait_for_selector(".modal-overlay .sheet", timeout=5000)
+    cnt = " ".join(admin.inner_text(".sheet-count").split())
+    check(cnt == "삭제될 전체 주문 3건", "전체 비우기 모달에 숨은 이전 날짜 포함 3건 표시", cnt)
+    check("3건" in admin.inner_text(".sheet-msg"), "안내문에 3건 포함")
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => JSON.parse(localStorage.getItem('__mock_supa_db__')).kiosk_orders.length === 0", timeout=8000)
+    wait_text(admin, ".toast", "3건 초기화 완료 · 다음 주문 #001", timeout=5000)
+    db = mock_db(admin)
+    check(len(db["kiosk_orders"]) == 0 and len(db["kiosk_counters"]) == 0, "모든 날짜 주문·카운터 0")
+    calls = admin.evaluate("() => (window.__mockSupaRpcCalls || []).slice(%d)" % rpc_before)
+    fns = [c["fn"] for c in calls]
+    day_calls = [c["params"].get("p_date") for c in calls if c["fn"] == "reset_kiosk_day"]
+    check(fns[0] == "reset_all_kiosk_orders" and fns.count("reset_kiosk_day") == 2 and set(day_calls) == {"2026-12-29", today_kst()}, "reset_all_kiosk_orders 미존재 → reset_kiosk_day 를 날짜별(어제·오늘)로 폴백 호출", str(calls))
+    board.wait_for_function("() => document.querySelectorAll('.bp-num.called').length === 0", timeout=6000)
+    check(True, "전체 비우기 → 현황판도 비워짐")
+    wait_state(admin, "st.orders.length === 0")
+
+    # --- 새 스키마(reset_all_kiosk_orders 존재)에서는 RPC 1회 ---
+    print("\n[M10d] 새 스키마(reset_all_kiosk_orders 존재) — 전체 비우기 RPC 1회 호출")
+    admin.evaluate("""() => {
+        localStorage.setItem('__mock_supa_has_reset_all__', '1');
+        const k = '__mock_supa_db__';
+        const d = JSON.parse(localStorage.getItem(k));
+        const now = new Date().toISOString();
+        const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+        for (let i = 1; i <= 2; i++) {
+            d.kiosk_orders.push({ id: d.nextOrderId++, order_number: i, business_date: today, party_size: 1, customer_name: '테스트' + i, items: [{ id: 'icetea', name: '아이스티', qty: 1 }], memo: null, status: 'new', created_at: now, updated_at: now, called_at: null });
+        }
+        localStorage.setItem(k, JSON.stringify(d));
+    }""")
+    rpc_before = admin.evaluate("() => (window.__mockSupaRpcCalls || []).length")
+    admin.click('[data-action="reset-all"]')
+    admin.wait_for_selector(".modal-overlay .sheet", timeout=5000)
+    cnt = " ".join(admin.inner_text(".sheet-count").split())
+    check("2건" in cnt, "전체 비우기 모달 2건 표시", cnt)
+    admin.click('[data-action="confirm-modal"]')
+    admin.wait_for_function("() => JSON.parse(localStorage.getItem('__mock_supa_db__')).kiosk_orders.length === 0", timeout=6000)
+    wait_text(admin, ".toast", "2건 초기화 완료 · 다음 주문 #001", timeout=4000)
+    calls = admin.evaluate("() => (window.__mockSupaRpcCalls || []).slice(%d)" % rpc_before)
+    check([c["fn"] for c in calls] == ["reset_all_kiosk_orders"], "reset_all_kiosk_orders RPC 1회로 전체 비우기", str(calls))
+    db = mock_db(admin)
+    check(len(db["kiosk_orders"]) == 0 and len(db["kiosk_counters"]) == 0, "새 RPC → 모든 주문·카운터 삭제")
 
     # --- 관리자 Supabase 설정 UI: 연결 해제 / 연결 테스트 ---
     print("\n[M11] 관리자 Supabase 설정 UI — 연결 해제 → 로컬 모드 · 연결 테스트 → 실시간 연동 재개")
@@ -1105,7 +1542,7 @@ def main():
 
     # 스크린샷 규격 확인
     print("\n=== [P] 스크린샷 1280×800 확인 ===")
-    for name in ("welcome.png", "party-size.png", "order.png", "order-name-error.png", "complete.png", "admin-pin.png", "admin-orders.png", "admin-orders-done.png", "admin-menu.png", "admin-menu-edit.png", "admin-stats.png", "order-soldout.png", "board.png"):
+    for name in ("welcome.png", "party-size.png", "order.png", "order-name-error.png", "complete.png", "admin-pin.png", "admin-orders.png", "admin-orders-done.png", "admin-undo-toast.png", "admin-recent-history.png", "admin-menu.png", "admin-menu-edit.png", "admin-stats.png", "order-soldout.png", "board.png"):
         p = OUT / name
         if not p.exists():
             check(False, f"screenshots/{name} 생성")

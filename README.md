@@ -9,6 +9,8 @@
 - **실제 컬러 메뉴 사진 5종** — `public/images/`에 로컬 저장된 고해상도 컬러 사진을 `object-cover`로 표시합니다(흑백 필터 없음).
 - **태블릿 2대 실시간 연동 = Supabase** — `public/config.js`의 공개(publishable) 키로 연결되며, Realtime(`postgres_changes`) + 5초 폴백 폴링으로 주문·메뉴·품절·호출이 즉시 동기화됩니다. Supabase가 미연결·오프라인이면 조용히 **로컬 모드**(localStorage + BroadcastChannel)로 동작합니다.
 - **띵동! 알림** — 관리자에서 새 주문이 도착할 때, 호출 현황판에서 주문이 ‘가지러 오세요!’(완료·호출)로 바뀔 때 따뜻한 2음 벨 **“띵동!”**(Web Audio)이 울립니다.
+- **주문 되돌리기(Undo)** — 칸반 카드의 **`← 대기로`** · **`← 제조중으로`** 버튼, 상태를 바꿀 때마다 약 6.5초 뜨는 검정 **되돌리기 토스트**, 그리고 칸반 아래 **`최근 수령·취소 내역`** 패널(`수령 완료 N건` · `취소 N건`)에서 잘못 누른 주문을 즉시 되돌릴 수 있습니다.
+- **기록 초기화** — 관리자 `통계·설정` 최상단의 **기록 초기화** 밴드에서 **`오늘 주문 초기화`**(오늘 주문 삭제 + `#001`부터 다시 시작)와 **`전체 주문 기록 비우기`**(이전 날짜까지 테스트 데이터 전부 삭제)를 실행합니다. 둘 다 삭제될 주문 수를 보여 주는 모노크롬 확인 모달을 거칩니다.
 - **관리자 PIN** — PIN은 평문으로 저장·표시하지 않고 **SHA-256 해시**로만 비교합니다(화면·힌트·플레이스홀더 어디에도 PIN 숫자를 노출하지 않음). 기본 PIN 값은 코드/README에 적지 않으며, `public/app.js`의 `DEFAULT_PIN_HASH`와 Supabase `kiosk_settings.admin_pin_hash`로 관리합니다.
 
 > **모든 메뉴는 무료 배부입니다.** 가격·결제·매출 UI가 없고, 주문번호(`#001`) 발급과 호출이 중심입니다.
@@ -32,6 +34,10 @@
 | 관리자 · 통계·설정 | 완료 호출 상태 | 품절 표시 |
 | --- | --- | --- |
 | ![통계](screenshots/admin-stats.png) | ![완료호출](screenshots/admin-orders-done.png) | ![품절](screenshots/order-soldout.png) |
+
+| 되돌리기 토스트 | 최근 수령·취소 내역 (되돌리기) |
+| --- | --- |
+| ![되돌리기토스트](screenshots/admin-undo-toast.png) | ![최근내역](screenshots/admin-recent-history.png) |
 
 모든 스크린샷은 1280×800 에서 실제로 렌더링해 캡처한 것입니다(`screenshots/` 폴더).
 
@@ -100,6 +106,7 @@ Supabase Dashboard → **SQL Editor** → [`supabase/schema.sql`](supabase/schem
 | `public.kiosk_counters` | 날짜별 주문번호 카운터(RPC 전용 · anon 직접 접근 불가) |
 | `next_order_number(p_date)` | 두 태블릿이 같은 순간에 주문해도 겹치지 않는 주문번호를 **원자적**으로 발급 (`on conflict do update`) |
 | `reset_kiosk_day(p_date)` | 그 날짜 주문 삭제 + 카운터 리셋을 한 번에 |
+| `reset_all_kiosk_orders()` | (선택 · 새 스키마) 모든 날짜의 주문·카운터를 한 번에 삭제. 아직 이 함수가 없는 스키마에서도 앱은 `reset_kiosk_day`를 날짜별로 호출해 **전체 기록 비우기**가 바로 동작합니다. |
 | RLS 정책 | 부스 태블릿이 로그인 없이 바로 동기화되도록 anon 에 `SELECT/INSERT/UPDATE` 허용 (주문 삭제는 RPC만) |
 | Realtime | `supabase_realtime` publication 에 `kiosk_orders` · `kiosk_menu` · `kiosk_settings` 등록 |
 
@@ -109,6 +116,28 @@ Supabase Dashboard → **SQL Editor** → [`supabase/schema.sql`](supabase/schem
 - 아직 연결되지 않았거나 오프라인이면 배지가 **`로컬 모드 · Supabase 미연결`**로 표시되며 localStorage로 조용히 동작합니다(30초마다 자동 재연결 시도 · 스키마 실행 직후 재접속 없이 연결됨).
 - **관리자 → 통계·설정 → Supabase 실시간 연동** 카드에서 Project URL · Anon/Publishable Key 를 입력해 **`연결 테스트`** 할 수 있습니다(성공 시 이 브라우저 localStorage에 저장). **`연결 해제`**를 누르면 이 브라우저는 로컬 모드로 전환됩니다. 이 설정 UI는 **관리자 화면에만** 있고 서브 태블릿(`?mode=sub`)에는 나타나지 않습니다.
 - 데이터 흐름: 주문 접수 → `rpc('next_order_number')` → `kiosk_orders` insert → (재고 관리 메뉴는 `kiosk_menu.stock` 차감) → Realtime 이벤트로 다른 태블릿 즉시 갱신(＋5초 폴백 폴링, 끊기면 `재연결 중…`).
+
+---
+
+## 주문 되돌리기 · 기록 초기화
+
+### 주문 되돌리기 (관리자 → 주문 관리)
+
+- **칸반 카드 되돌리기 버튼**
+  - `대기`: `제조 시작` · `취소`
+  - `제조중`: `완료 · 호출` · **`← 대기로`** · `취소`
+  - `완료`: `수령 완료` · `재호출` · **`← 제조중으로`** · `취소`
+- **되돌리기 토스트** — 상태를 바꿀 때마다 화면 아래에 검은 토스트가 약 6.5초 떠서 **`되돌리기`** 한 번으로 직전 상태를 그대로 복원합니다(예: `#003 이서준 취소됨 · 되돌리기`). 취소를 되돌리면 재고도 다시 차감되고, `called_at`(호출 시각)은 완료 상태로 복원될 때 유지됩니다. 되돌려 `대기(new)`로 돌아갈 때는 새 주문 띵동이 울리지 않습니다.
+- **최근 수령·취소 내역** — 칸반 아래 스트립의 **`수령 완료 N건`** · **`취소 N건`** 칩을 누르면 오늘의 `수령 완료(picked_up)`·`취소(cancelled)` 주문 목록이 펼쳐지고, 각 행의 **`되돌리기`** 로 복구합니다.
+  - `수령 완료` → `완료(done)` 복원 (칸반·호출 현황판에 다시 표시)
+  - `취소` → 이 세션에서 기억한 직전 상태(대기/제조중/완료)로 복원, 기록이 없으면 `대기(new)`
+- 모든 변경은 Supabase `kiosk_orders.status` · `called_at` 업데이트(또는 로컬 저장소)와 Realtime/BroadcastChannel 로 서브 태블릿·호출 현황판에 즉시 반영됩니다.
+
+### 기록 초기화 (관리자 → 통계·설정 최상단)
+
+- **`오늘 주문 초기화`** — 오늘 주문을 삭제하고 오늘 주문번호 카운터를 0으로 되돌려 다음 주문이 `#001`부터 시작됩니다(Supabase `reset_kiosk_day(today)` · 로컬 저장소). 이전 날짜 기록은 유지됩니다.
+- **`전체 주문 기록 비우기`** — 이전 날짜의 숨은 기록까지 포함해 모든 주문을 삭제합니다. Supabase에서는 `reset_all_kiosk_orders()` RPC가 있으면 한 번에, 아직 없는 스키마라면 모든 `business_date`를 모아 `reset_kiosk_day`를 날짜별로 호출해 동작합니다.
+- 두 버튼 모두 **삭제될 주문 수**를 보여 주는 모노크롬 확인 모달(빨강 없음)을 거친 뒤, 완료 시 **`N건 초기화 완료 · 다음 주문 #001`** 토스트를 띄우고 칸반·통계·호출 현황판을 즉시 갱신합니다.
 
 ---
 
@@ -162,9 +191,9 @@ python3 tests/e2e.py     # Playwright Chromium 1280×800
 
 `tests/e2e.py`는 세 부분을 검증합니다.
 
-1. **정적 검사** — `config.js` 값, 이미지 5종(800×600 · 컬러 · 120KB 미만), `supabase/schema.sql` 구성요소, 평문 PIN·주문 유형 잔재·불필요한 내보내기 문구 부재.
-2. **로컬 모드** — `config.js`를 빈 값으로 바꾼 컨텍스트에서 환영 → 인원수 → 주문(컬러 사진) → 이름 필수 검증 → 바로 접수 → 완료 → PIN(기본 PIN 허용 · 이전 PIN 거부) → 칸반 · 현황판 · 띵동 → 메뉴·품절 → 통계 → 초기화 → PIN 변경.
-3. **Supabase 모드** — `@supabase/supabase-js@2` CDN 번들을 `tests/supabase-mock.js`로 대체해 `next_order_number`/`reset_kiosk_day` RPC, `kiosk_orders` insert/update, Realtime(`postgres_changes`) 알림·띵동, 설정 UI(`연결 테스트`/`연결 해제`)를 검증합니다.
+1. **정적 검사** — `config.js` 값, 이미지 5종(800×600 · 컬러 · 120KB 미만), `supabase/schema.sql` 구성요소, 평문 PIN·주문 유형 잔재·불필요한 내보내기 문구 부재, 되돌리기·기록 초기화 코드/스타일.
+2. **로컬 모드** — `config.js`를 빈 값으로 바꾼 컨텍스트에서 환영 → 인원수 → 주문(컬러 사진) → 이름 필수 검증 → 바로 접수 → 완료 → PIN(기본 PIN 허용 · 이전 PIN 거부) → 칸반 · 현황판 · 띵동 → 메뉴·품절 → 통계 → **기록 초기화(오늘/전체 · 개수 모달 · 이전 날짜 포함)** → **주문 되돌리기(토스트 · ← 대기로/← 제조중으로 · 최근 수령·취소 내역 · 현황판 동기화)** → PIN 변경.
+3. **Supabase 모드** — `@supabase/supabase-js@2` CDN 번들을 `tests/supabase-mock.js`로 대체해 `next_order_number`/`reset_kiosk_day`/`reset_all_kiosk_orders` RPC, `kiosk_orders` insert/update, Realtime(`postgres_changes`) 알림·띵동·되돌리기, **전체 비우기 폴백(새 RPC 미존재 시 날짜별 `reset_kiosk_day`)**, 설정 UI(`연결 테스트`/`연결 해제`)를 검증합니다.
 
 ## 폴더 구조
 

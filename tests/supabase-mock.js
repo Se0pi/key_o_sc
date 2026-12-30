@@ -228,6 +228,8 @@
   function runRpc(client, fn, params) {
     var db = loadDb();
     var result = { data: null, error: null };
+    window.__mockSupaRpcCalls = window.__mockSupaRpcCalls || [];
+    window.__mockSupaRpcCalls.push({ fn: fn, params: clone(params) });
     if (fn === 'next_order_number') {
       var date = params.p_date;
       var maxNo = 0;
@@ -247,6 +249,21 @@
       db.kiosk_counters = db.kiosk_counters.filter(function (x) { return x.business_date !== d2; });
       saveDb(db);
       result.data = before - db.kiosk_orders.length;
+      return Promise.resolve(result);
+    }
+    if (fn === 'reset_all_kiosk_orders') {
+      // 실제 Supabase 스키마에 아직 이 RPC가 없는 경우를 기본으로 재현합니다.
+      // (localStorage.__mock_supa_has_reset_all__ = '1' 이면 새 스키마처럼 동작)
+      if (localStorage.getItem('__mock_supa_has_reset_all__') !== '1') {
+        result.error = { message: 'Could not find the function public.reset_all_kiosk_orders without parameters in the schema cache', code: 'PGRST202' };
+        return Promise.resolve(result);
+      }
+      var beforeAll = db.kiosk_orders.length;
+      db.kiosk_orders.forEach(function (o) { postEvent('kiosk_orders', 'DELETE', o); });
+      db.kiosk_orders = [];
+      db.kiosk_counters = [];
+      saveDb(db);
+      result.data = beforeAll;
       return Promise.resolve(result);
     }
     result.error = { message: 'function ' + fn + ' does not exist', code: 'PGRST202' };
