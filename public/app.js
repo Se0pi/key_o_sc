@@ -1408,9 +1408,9 @@
       : '<div class="bp-empty">잠시만 기다려 주세요</div>';
     var doneHtml = doneO.length
       ? doneO.map(function (o) {
-          return '<div class="bp-num called">#' + pad3(o.orderNo) + '<small>호출 중 · 카운터로 오세요</small></div>';
+          return '<div class="bp-num called">#' + pad3(o.orderNo) + '<small>가지러 오세요!</small></div>';
         }).join('')
-      : '<div class="bp-empty">호출 중인 주문이 없습니다</div>';
+      : '<div class="bp-empty">가지러 오실 주문이 없습니다</div>';
 
     return (
       '<div class="view-board">' +
@@ -1426,11 +1426,11 @@
       '      <div class="bp-body">' + waitHtml + '</div>' +
       '    </section>' +
       '    <section class="board-pane call">' +
-      '      <div class="bp-head">완료 · 카운터로 오세요! <span class="en">READY TO PICK UP</span><span class="cnt">' + doneO.length + '</span></div>' +
+      '      <div class="bp-head">가지러 오세요! <span class="en">READY TO PICK UP</span><span class="cnt">' + doneO.length + '</span></div>' +
       '      <div class="bp-body">' + doneHtml + '</div>' +
       '    </section>' +
       '  </main>' +
-      '  <div class="board-foot">주문번호를 부르면 카운터로 와 주세요 · 모든 메뉴 무료 배부</div>' +
+      '  <div class="board-foot">가지러 오세요! · 주문번호를 부르면 카운터에서 받아 가세요 · 모든 메뉴 무료 배부</div>' +
       '</div>'
     );
   }

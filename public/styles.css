@@ -2878,6 +2878,202 @@ svg {
 }
 
 /* ------------------------------------------------------------
+   호출 현황판 · 가지러 오세요 — 맘스터치 무드 (이 화면 전용 스코프)
+   · 시그니처 옐로 #FFBC0D + 딥 에스프레소 #231F20 + 워밍 크림 #FFFBF0
+   · 환영 · 주문 · 완료 · 관리자 · PIN 화면은 무신사 모노크롬 그대로 유지
+------------------------------------------------------------ */
+.view-board {
+  background: #FFFBF0;
+  color: #231F20;
+}
+.view-board .board-top {
+  background: #231F20;
+  color: #FFBC0D;
+  border-bottom: none;
+  margin-bottom: 16px;
+  padding: 16px 30px;
+  gap: 16px;
+}
+.view-board .board-top .brand {
+  color: #FFBC0D;
+  font-weight: 900;
+  font-size: 19px;
+  letter-spacing: -0.03em;
+}
+.view-board .brand-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: #FFBC0D;
+  color: #231F20;
+}
+.view-board .brand-mark svg {
+  width: 24px;
+  height: 24px;
+}
+.view-board .brand-mark svg path[fill="#000000"] {
+  fill: #FFBC0D;
+}
+.view-board .board-title {
+  color: #FFFFFF;
+  font-weight: 900;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+.view-board .board-title .tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  background: #FFBC0D;
+  color: #231F20;
+  padding: 4px 9px;
+  border-radius: 8px;
+}
+.view-board .board-clock {
+  color: #FFBC0D;
+  font-weight: 800;
+  font-size: 27px;
+}
+.view-board .board-top .btn-soft {
+  height: 44px;
+  padding: 0 18px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFE9A8;
+  border: 1.5px solid rgba(255, 188, 13, 0.45);
+  font-weight: 800;
+}
+.view-board .board-top .btn-soft:hover {
+  background: #FFBC0D;
+  border-color: #FFBC0D;
+  color: #231F20;
+}
+.view-board .board-main {
+  gap: 16px;
+  padding: 0 30px 18px;
+}
+/* 왼쪽 — 준비 중 번호: 따뜻한 화이트/크림 판 + 에스프레소 번호 */
+.view-board .board-pane {
+  background: #FFFFFF;
+  border: 2px solid #EFE8D8;
+  border-radius: 24px;
+  box-shadow: 0 6px 0 rgba(35, 31, 32, 0.06);
+}
+.view-board .board-pane .bp-head {
+  color: #231F20;
+  font-weight: 900;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+  padding: 16px 22px 12px;
+}
+.view-board .board-pane .bp-head .en {
+  color: #B9861A;
+  font-weight: 800;
+}
+.view-board .board-pane .bp-head .cnt {
+  background: #FFBC0D;
+  color: #231F20;
+  border-radius: 10px;
+  font-weight: 800;
+  padding: 3px 11px;
+}
+.view-board .board-pane .bp-num.waiting {
+  min-width: 148px;
+  height: 92px;
+  border-radius: 18px;
+  background: #FFF6DC;
+  border: 2px solid #F0DFB4;
+  color: #231F20;
+  font-size: 44px;
+  box-shadow: 0 4px 0 rgba(35, 31, 32, 0.06);
+}
+.view-board .board-pane .bp-num.waiting small {
+  color: #7C4A26;
+  font-weight: 800;
+  font-size: 11px;
+  margin-top: 7px;
+}
+.view-board .board-pane .bp-num.making {
+  min-width: 148px;
+  height: 92px;
+  border-radius: 18px;
+  background: #FFBC0D;
+  border: 2px solid #231F20;
+  color: #231F20;
+  font-size: 44px;
+  box-shadow: 0 4px 0 #231F20;
+}
+.view-board .board-pane .bp-num.making small {
+  color: #4A2A18;
+  font-weight: 800;
+  font-size: 11px;
+  margin-top: 7px;
+}
+.view-board .board-pane .bp-empty {
+  color: #B7AB9C;
+  font-weight: 800;
+}
+/* 오른쪽 — 가지러 오세요!: 딥 에스프레소 판 + 맘스터치 옐로 호출 타일 */
+.view-board .board-pane.call {
+  background: #231F20;
+  border-color: #231F20;
+  color: #FFFFFF;
+  box-shadow: 0 6px 0 rgba(35, 31, 32, 0.18);
+}
+.view-board .board-pane.call .bp-head {
+  color: #FFBC0D;
+  font-weight: 900;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+  padding: 16px 22px 12px;
+}
+.view-board .board-pane.call .bp-head .en {
+  color: rgba(255, 188, 13, 0.68);
+}
+.view-board .board-pane.call .bp-head .cnt {
+  background: #FFBC0D;
+  color: #231F20;
+  border-radius: 10px;
+  padding: 3px 11px;
+  font-weight: 800;
+}
+.view-board .board-pane.call .bp-empty {
+  color: rgba(255, 246, 220, 0.42);
+  font-weight: 800;
+}
+.view-board .bp-num.called {
+  min-width: 216px;
+  height: 132px;
+  padding: 0 22px;
+  border-radius: 22px;
+  background: #FFBC0D;
+  border: 3px solid #FFD766;
+  color: #231F20;
+  font-size: 70px;
+  letter-spacing: -0.05em;
+  box-shadow: 0 0 0 0 rgba(255, 188, 13, 0.7), 0 8px 0 rgba(0, 0, 0, 0.35);
+  animation: boardCallPulse 1.8s ease-in-out infinite;
+}
+.view-board .bp-num.called small {
+  color: #231F20;
+  opacity: 0.82;
+  font-size: 13.5px;
+  font-weight: 900;
+  margin-top: 10px;
+  letter-spacing: 0.04em;
+}
+.view-board .board-foot {
+  color: #7A6A55;
+  font-weight: 700;
+  padding: 0 30px 12px;
+}
+@keyframes boardCallPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 188, 13, 0.7), 0 8px 0 rgba(0, 0, 0, 0.35); }
+  50% { box-shadow: 0 0 0 9px rgba(255, 188, 13, 0.22), 0 8px 0 rgba(0, 0, 0, 0.35), 0 0 42px rgba(255, 188, 13, 0.55); }
+}
+
+/* ------------------------------------------------------------
    모달 · 시트 · 토스트
 ------------------------------------------------------------ */
 .modal-overlay {
