@@ -211,6 +211,8 @@ npx wrangler pages deploy
   **서로 다른 태블릿 두 대를 실시간 연동**하려면 Cloudflare Pages + D1(또는 Firebase/Supabase 같은 외부 동기화 백엔드)이 필요합니다.
 - `wrangler.toml` · `schema.sql` · `functions/api/[[path]].js` 는 그대로 유지되므로, 나중에 Cloudflare Pages를 연결하면
   같은 저장소에서 바로 D1 실시간 동기화 모드로 업그레이드됩니다.
+- **주의(SHA-256 저장소)**: 이 저장소는 Git SHA-256 object format을 사용합니다. `actions/checkout@v4` 는 내부적으로 `git init`(기본 sha1)을 실행하므로,
+  워크플로 전역 `env: GIT_DEFAULT_HASH: sha256` 과 `with: ref: refs/heads/main` 이 있어야 checkout이 성공합니다. (빠지면 `mismatched algorithms: client sha1; server sha256` 또는 `couldn't find remote ref <sha>` 오류)
 
 ---
 
