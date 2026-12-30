@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars
+tests/*.sqlite
+tests/*.sqlite-*
+tests/_downloaded.csv
+tests/_local.csv
+.DS_Store
+Thumbs.db
