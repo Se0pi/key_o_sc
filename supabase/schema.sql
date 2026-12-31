@@ -283,8 +283,15 @@ on conflict (id) do nothing;
 -- 기본 설정
 --   · admin_pin_hash = SHA-256(기본 PIN) — 평문 PIN 은 어디에도 저장하지 않습니다.
 --     (관리자 모드 → 통계·설정 → 스태프 PIN 변경에서 바꿀 수 있습니다.)
+--   · bgm_url / bgm_enabled / bgm_volume — 호출 현황판(YouTube) 배경음악.
+--     모두 kiosk_settings 의 key/value 행이라 새 컬럼이나 스키마 변경이 필요 없으며,
+--     기존 DB에 이 행들이 없어도 앱은 기본값(빈 링크 · 켜짐 · 볼륨 50)으로 동작합니다.
+--     (관리자 화면에서 저장하면 자동으로 이 행들이 생깁니다 · SQL 재실행은 선택사항)
 insert into public.kiosk_settings (key, value)
 values
   ('booth_name', '축제 부스'),
-  ('admin_pin_hash', 'cd2d44c931be8534bd5fa86f9d3cd8117537783d070895848e969e98791109b3')
+  ('admin_pin_hash', 'cd2d44c931be8534bd5fa86f9d3cd8117537783d070895848e969e98791109b3'),
+  ('bgm_url', ''),
+  ('bgm_enabled', '1'),
+  ('bgm_volume', '50')
 on conflict (key) do nothing;

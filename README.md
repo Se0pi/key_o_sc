@@ -141,6 +141,22 @@ Supabase Dashboard → **SQL Editor** → [`supabase/schema.sql`](supabase/schem
 
 ---
 
+## 호출판 배경음악 (YouTube)
+
+- **위치**: 관리자(`?mode=admin`) → `통계·설정` → **`호출판 배경음악 (YouTube)`** 밴드 (기록 초기화 밴드 바로 아래 · 무신사 화이트&블랙 모노크롬).
+- **입력**: YouTube **플레이리스트** (`youtube.com/playlist?list=PL…`, `watch?v=…&list=PL…`) 또는 **단일 영상** (`watch?v=…`, `youtu.be/…`, `/embed/…`, `/shorts/…`) 주소. 원본 플레이리스트 ID(`PL…`/`UU…`/`OLAK…`/`RD…`)나 11자리 영상 ID도 인식합니다. 입력하는 동안 배지가 `플레이리스트 인식됨` / `단일 영상 인식됨` / 경고를 실시간으로 보여 줍니다.
+- **설정 항목**: `bgm_url`(링크) · `bgm_enabled`(ON/OFF) · `bgm_volume`(0~100, 기본 50). **`저장·호출판에 반영`** 으로 저장하고 **`링크 지우기`** 로 비웁니다.
+- **재생 화면**: 호출 현황판(`?mode=board`) 전용. 서브·관리자 화면에서는 재생되지 않고 서브 화면에는 BGM UI/YouTube 스크립트가 전혀 없습니다.
+  - 호출 현황판 하단에 맘스터치 무드(옐로 `#FFBC0D` × 에스프레소 `#231F20`)의 **미니 BGM 도크**가 나타납니다: `음악 켜기/일시정지` 1-tap 버튼 · 플레이리스트 `이전/다음 곡` · 음소거 · 상태 문구(`대기 중 · 눌러서 켜기`, `재생 중 · 플레이리스트` 등) · 200×112 미니 플레이어 프리뷰.
+  - 브라우저 자동재생 정책 때문에 **호출판 화면을 처음 한 번 터치하거나 `음악 켜기`를 누르면** 재생이 시작됩니다.
+  - **띵동! 덕킹**: 호출 현황판에서 `띵동!` 소리가 울리면 BGM 볼륨을 설정값의 약 18%로 낮췄다가 약 1.9초 뒤 자동 복구합니다.
+  - **오류 대응**: 임베드 제한(101/150)·삭제/비공개(100) 오류를 감지하면 짧게 안내하고, 플레이리스트면 다음 곡으로 자동 이동합니다(연속 5회 넘김 상한으로 무한 반복 방지). 단일 영상이면 안내만 표시합니다.
+  - 관리자에서 링크·ON/OFF·볼륨을 바꾸면 호출 현황판에 **새로고침 없이 실시간 반영**됩니다(로컬 모드는 BroadcastChannel, Supabase 모드는 Realtime).
+- **SQL 재실행 불필요**: BGM 설정은 기존 `kiosk_settings` 의 key/value 행(`bgm_url` · `bgm_enabled` · `bgm_volume`)에 저장됩니다. 새 컬럼·함수가 없어서 **이미 스키마를 실행한 라이브 DB에서도 그대로 동작**하며, SQL 재실행은 선택사항입니다(`schema.sql`에는 기본값 행이 추가되어 있을 뿐).
+- 일부 저작권 영상은 외부 재생(임베드)이 막힐 수 있어 로파이/배경음악 모음 플레이리스트를 권장합니다.
+
+---
+
 ## 띵동! 알림 (Web Audio)
 
 - **소리**: 높은 음 `E5(659Hz)` → 0.18초 뒤 낮은 음 `C5(523Hz)` — 사인 + 트라이앵글 배음의 따뜻한 2음 벨 **“띵동!”**.
@@ -193,7 +209,9 @@ python3 tests/e2e.py     # Playwright Chromium 1280×800
 
 1. **정적 검사** — `config.js` 값, 이미지 5종(800×600 · 컬러 · 120KB 미만), `supabase/schema.sql` 구성요소, 평문 PIN·주문 유형 잔재·불필요한 내보내기 문구 부재, 되돌리기·기록 초기화 코드/스타일.
 2. **로컬 모드** — `config.js`를 빈 값으로 바꾼 컨텍스트에서 환영 → 인원수 → 주문(컬러 사진) → 이름 필수 검증 → 바로 접수 → 완료 → PIN(기본 PIN 허용 · 이전 PIN 거부) → 칸반 · 현황판 · 띵동 → 메뉴·품절 → 통계 → **기록 초기화(오늘/전체 · 개수 모달 · 이전 날짜 포함)** → **주문 되돌리기(토스트 · ← 대기로/← 제조중으로 · 최근 수령·취소 내역 · 현황판 동기화)** → PIN 변경.
-3. **Supabase 모드** — `@supabase/supabase-js@2` CDN 번들을 `tests/supabase-mock.js`로 대체해 `next_order_number`/`reset_kiosk_day`/`reset_all_kiosk_orders` RPC, `kiosk_orders` insert/update, Realtime(`postgres_changes`) 알림·띵동·되돌리기, **전체 비우기 폴백(새 RPC 미존재 시 날짜별 `reset_kiosk_day`)**, 설정 UI(`연결 테스트`/`연결 해제`)를 검증합니다.
+3. **Supabase 모드** — `@supabase/supabase-js@2` CDN 번들을 `tests/supabase-mock.js`로 대체해 `next_order_number`/`reset_kiosk_day`/`reset_all_kiosk_orders` RPC, `kiosk_orders` insert/update, Realtime(`postgres_changes`) 알림·띵동·되돌리기, **전체 비우기 폴백(새 RPC 미존재 시 날짜별 `reset_kiosk_day`)**, 설정 UI(`연결 테스트`/`연결 해제`), **호출판 배경음악 설정의 `kiosk_settings` key/value 저장·Realtime 반영**을 검증합니다.
+
+YouTube 플레이어는 실제 네트워크 대신 `tests/youtube-mock.js`(IFrame Player API 목)로 검증합니다 — URL 파서, 관리자 배경음악 밴드, 호출 현황판 미니 도크, 1-tap 재생·다음/이전·음소거·띵동 덕킹·오류(101/150) 자동 넘김과 5회 상한까지 포함합니다.
 
 ## 폴더 구조
 

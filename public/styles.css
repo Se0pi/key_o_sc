@@ -4066,3 +4066,342 @@ svg {
   .reset-actions { justify-content: flex-end; }
   .recent-note { display: none; }
 }
+
+/* ============================================================
+   v4 — 호출판 배경음악 (YouTube) · 관리자 통계·설정 밴드 + 호출 현황판 미니 도크
+   · 관리자: 무신사 화이트&블랙 모노크롬
+   · 호출 현황판: 맘스터치 옐로 #FFBC0D × 에스프레소 #231F20
+   ============================================================ */
+
+/* --- 관리자 통계·설정: 배경음악 밴드 --- */
+.bgm-band {
+  grid-column: 1 / -1;
+  background: #fff;
+  border: 2px solid var(--black);
+  border-radius: 4px;
+  padding: 10px 16px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.bgm-lead {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.bgm-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--black);
+  white-space: nowrap;
+  flex: none;
+}
+.bgm-title > svg { width: 17px; height: 17px; flex: none; }
+.bgm-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  background: var(--black);
+  color: #fff;
+  padding: 2px 6px;
+  border-radius: 2px;
+}
+.bgm-sub {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gray-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.bgm-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.bgm-controls .bgm-url {
+  flex: 1 1 220px;
+  min-width: 150px;
+  height: 38px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  letter-spacing: -0.01em;
+}
+.bgm-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--gray-1);
+  font-size: 11.5px;
+  font-weight: 800;
+  white-space: nowrap;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bgm-badge.ok { background: var(--black); border-color: var(--black); color: #fff; }
+.bgm-badge.bad { background: #fff; border: 1px dashed var(--black); color: var(--black); }
+.bgm-badge.empty { color: var(--gray-3); }
+.bgm-switch {
+  flex: none;
+  height: 34px;
+  padding: 0 10px 0 6px;
+  border-radius: 2px;
+  border: 1.5px solid var(--black);
+  background: #fff;
+  color: var(--black);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.bgm-switch-dot {
+  width: 24px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--gray-4);
+  position: relative;
+  transition: background 0.15s;
+  flex: none;
+}
+.bgm-switch-dot::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 0.15s;
+}
+.bgm-switch.on { background: var(--black); color: #fff; }
+.bgm-switch.on .bgm-switch-dot { background: #fff; }
+.bgm-switch.on .bgm-switch-dot::after { background: var(--black); left: 12px; }
+.bgm-vol {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gray-1);
+  white-space: nowrap;
+}
+.bgm-vol input[type="range"] {
+  width: 84px;
+  accent-color: var(--black);
+  cursor: pointer;
+}
+.bgm-vol b {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--black);
+  min-width: 34px;
+  text-align: right;
+}
+.bgm-band .btn {
+  flex: none;
+  height: 36px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  border-radius: 2px;
+  white-space: nowrap;
+}
+.bgm-hint {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gray-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (min-width: 1081px) {
+  .stats-grid {
+    grid-template-rows: auto auto 280px 280px;
+    align-content: start;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .stats-grid > .reset-card { min-height: 62px; }
+}
+
+/* --- 호출 현황판: 하단 BGM 도크 --- */
+body.bgm-on .view-board .board-main { padding-bottom: 148px; }
+body.bgm-on .view-board .board-foot { display: none; }
+.bgm-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 132px;
+  z-index: 40;
+  background: #231F20;
+  border-top: 3px solid #FFBC0D;
+  box-shadow: 0 -14px 34px rgba(35, 31, 32, 0.32);
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 8px 26px;
+  color: #FFF6DC;
+  box-sizing: border-box;
+}
+.bgm-dock-foot {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: rgba(255, 246, 220, 0.55);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bgm-dock-main {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.bgm-preview {
+  width: 200px;
+  height: 112px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #000;
+  border: 2px solid rgba(255, 188, 13, 0.5);
+  box-shadow: 0 4px 0 rgba(0, 0, 0, 0.35);
+  flex: none;
+}
+#bgm-player-box {
+  display: block;
+  width: 200px;
+  height: 112px;
+  border: 0;
+}
+.bgm-panel {
+  width: 186px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.bgm-kicker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #FFBC0D;
+  white-space: nowrap;
+}
+.bgm-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(255, 246, 220, 0.35);
+  flex: none;
+}
+.bgm-dock.is-playing .bgm-live-dot {
+  background: #FFBC0D;
+  box-shadow: 0 0 8px #FFBC0D;
+}
+.bgm-dock.is-ducked .bgm-live-dot { background: rgba(255, 188, 13, 0.45); box-shadow: none; }
+.bgm-kind {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(255, 188, 13, 0.16);
+  color: #FFE9A8;
+  letter-spacing: 0.02em;
+}
+.bgm-status {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #FFF6DC;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bgm-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.bgm-btn {
+  height: 38px;
+  border-radius: 12px;
+  border: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: inherit;
+  font-weight: 800;
+  font-size: 13px;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+.bgm-btn > svg { width: 16px; height: 16px; flex: none; }
+.bgm-btn.play {
+  padding: 0 14px;
+  min-width: 104px;
+  background: #FFBC0D;
+  color: #231F20;
+  box-shadow: 0 3px 0 rgba(0, 0, 0, 0.35);
+}
+.bgm-btn.play:hover { background: #FFD24A; }
+.bgm-btn.play > svg { width: 15px; height: 15px; }
+.bgm-btn.ghost {
+  width: 38px;
+  padding: 0;
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFE9A8;
+  border: 1.5px solid rgba(255, 188, 13, 0.4);
+}
+.bgm-btn.ghost:hover {
+  background: #FFBC0D;
+  border-color: #FFBC0D;
+  color: #231F20;
+}
+.bgm-btn.ghost[aria-pressed="true"] { color: rgba(255, 233, 168, 0.55); }
+.bgm-dock.single .bgm-prev,
+.bgm-dock.single .bgm-next { display: none; }
+@media (max-width: 760px) {
+  .bgm-lead { flex-wrap: wrap; }
+  .bgm-controls { flex-wrap: wrap; }
+  .bgm-sub { white-space: normal; }
+  .bgm-dock { height: auto; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 14px; }
+  .bgm-dock-foot { order: 2; white-space: normal; }
+  .bgm-dock-main { justify-content: center; }
+  body.bgm-on .view-board .board-main { padding-bottom: 190px; }
+}

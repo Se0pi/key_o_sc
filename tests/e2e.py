@@ -38,6 +38,11 @@ SUPABASE_URL = "https://dnfiygcgohohriqgwjav.supabase.co"
 SUPABASE_KEY = "sb_publishable_0JwqRn_-peR2Vp5axSE16w_Wdd6MDBm"
 MOCK_URL = "https://mock.supabase.co"
 MOCK_KEY = "sb_publishable_mock_key_for_e2e"
+YT_MOCK_JS = (ROOT / "tests" / "youtube-mock.js").read_text(encoding="utf-8")
+BGM_PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"
+BGM_PLAYLIST_ID = "PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"
+BGM_VIDEO_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+BGM_VIDEO_ID = "dQw4w9WgXcQ"
 
 passed = 0
 failed = 0
@@ -175,6 +180,21 @@ def get_ui(page):
     return page.evaluate("() => window.__festivalKiosk.getUI()")
 
 
+def get_bgm(page):
+    return page.evaluate("() => window.__festivalKiosk.getBgm()")
+
+
+def get_bgm_state(page):
+    return page.evaluate("() => { const st = window.__festivalKiosk.getState(); return { url: st.bgmUrl, enabled: st.bgmEnabled, volume: st.bgmVolume }; }")
+
+
+def install_yt_mock(ctx):
+    ctx.route(
+        "https://www.youtube.com/iframe_api*",
+        lambda route: route.fulfill(status=200, content_type="application/javascript", body=YT_MOCK_JS),
+    )
+
+
 def today_kst():
     from datetime import datetime, timezone, timedelta
     return datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
@@ -228,6 +248,19 @@ def run_static():
     for img in ("images/iced-tea.jpg", "images/choco-latte.jpg", "images/strawberry-latte.jpg", "images/ppungtwigi.jpg", "images/haribo.jpg"):
         check(img in app_src, f"app.js 메뉴 이미지 경로 {img}")
     check("filter: grayscale" not in css_src, "스타일시트에 메뉴 사진 grayscale 필터 없음")
+
+    # --- v4: 호출판 배경음악 (YouTube) ---
+    for snippet in (
+        "parseYouTubeUrl", "youtube.com/iframe_api", "data-input=\"bgm-url\"", "data-input=\"bgm-volume\"",
+        "data-action=\"save-bgm\"", "data-action=\"clear-bgm\"", "data-action=\"toggle-bgm\"",
+        "data-action=\"bgm-toggle\"", "data-action=\"bgm-next\"", "data-action=\"bgm-prev\"", "data-action=\"bgm-mute\"",
+        "bgm-dock", "data-bgm-status", "bgm_url", "bgm_enabled", "bgm_volume", "duckBgm", "BGM_DUCK_RATIO",
+        "임베드 제한 곡 · 다음 곡으로 이동",
+    ):
+        check(snippet in app_src, f"app.js v4 BGM 코드: {snippet[:44]}")
+    check("bgm-root" in idx_src, "index.html에 #bgm-root 컨테이너")
+    check(".bgm-band" in css_src and ".bgm-dock" in css_src and "body.bgm-on" in css_src, "styles.css: 관리자 밴드·호출판 도크·bgm-on 레이아웃 스타일")
+    check("bgm_url" in schema and "bgm_enabled" in schema and "bgm_volume" in schema, "schema.sql: 선택적 BGM 기본값 행 포함 (기존 key/value 테이블 그대로)")
 
     # --- 이미지: 실제 컬러 사진 · 로컬 저장 · 800x600 · 120KB 미만 ---
     ok_sizes = True
@@ -294,6 +327,7 @@ def run_local(browser):
     print("\n=== [L] 로컬 모드 — Supabase 미연결 · localStorage + BroadcastChannel ===")
     ctx = browser.new_context(viewport=VIEWPORT, locale="ko-KR")
     ctx.route("**/config.js", lambda route: route.fulfill(status=200, content_type="application/javascript", body=EMPTY_CONFIG_JS))
+    install_yt_mock(ctx)
     ext_requests = []
     ctx.on("request", lambda req: ext_requests.append(req.url) if SUPABASE_URL in req.url else None)
 
@@ -330,6 +364,39 @@ def run_local(browser):
     no_money_words(sub, "환영 화면")
     check_overflow(sub, "환영 화면")
     shot(sub, "welcome.png")
+
+    # --- YouTube URL 파서 (순수 함수) · 서브 화면에는 BGM 없음 ---
+    print("\n[L1b] YouTube URL 파서 단위 테스트 · 서브 화면에 BGM UI/YouTube 로드 없음")
+    parser_cases = [
+        ("https://www.youtube.com/playlist?list=" + BGM_PLAYLIST_ID, "playlist", BGM_PLAYLIST_ID, None),
+        ("https://www.youtube.com/watch?v=" + BGM_VIDEO_ID + "&list=" + BGM_PLAYLIST_ID, "playlist", BGM_PLAYLIST_ID, BGM_VIDEO_ID),
+        ("https://www.youtube.com/watch?v=" + BGM_VIDEO_ID, "video", None, BGM_VIDEO_ID),
+        ("https://youtu.be/" + BGM_VIDEO_ID, "video", None, BGM_VIDEO_ID),
+        ("https://youtu.be/" + BGM_VIDEO_ID + "?t=42", "video", None, BGM_VIDEO_ID),
+        ("https://www.youtube.com/embed/" + BGM_VIDEO_ID, "video", None, BGM_VIDEO_ID),
+        ("https://www.youtube.com/shorts/" + BGM_VIDEO_ID, "video", None, BGM_VIDEO_ID),
+        ("https://m.youtube.com/watch?v=" + BGM_VIDEO_ID, "video", None, BGM_VIDEO_ID),
+        ("https://music.youtube.com/watch?v=" + BGM_VIDEO_ID + "&list=" + BGM_PLAYLIST_ID, "playlist", BGM_PLAYLIST_ID, BGM_VIDEO_ID),
+        ("youtube.com/playlist?list=" + BGM_PLAYLIST_ID, "playlist", BGM_PLAYLIST_ID, None),
+        ("PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG", "playlist", "PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG", None),
+        ("dQw4w9WgXcQ", "video", None, "dQw4w9WgXcQ"),
+    ]
+    for url, kind, list_id, video_id in parser_cases:
+        r = sub.evaluate("u => window.__festivalKiosk.parseYouTubeUrl(u)", url)
+        check(r["kind"] == kind and r["listId"] == list_id and r["videoId"] == video_id and r["error"] is None, f"파서 OK: {url[:58]}", str(r))
+    for bad_url, must in (
+        ("https://vimeo.com/123456", "YouTube 주소만"),
+        ("https://www.youtube.com/watch?v=short", "확인해 주세요"),
+        ("https://www.youtube.com/playlist", "list 값이 없습니다"),
+        ("not a url at all", "YouTube 주소만"),
+        ("", "입력해 주세요"),
+    ):
+        r = sub.evaluate("u => window.__festivalKiosk.parseYouTubeUrl(u)", bad_url)
+        check(r["kind"] is None and r["listId"] is None and r["videoId"] is None and r["error"] and must in r["error"], f"파서 거부: {bad_url[:36]!r} → {must}", str(r))
+    check(sub.locator("#bgm-root").count() == 1 and sub.locator("#bgm-root").inner_html().strip() == "", "서브 화면: #bgm-root 비어 있음 (BGM 컨트롤 없음)")
+    check(sub.locator("[data-bgm-dock], [data-bgm-toggle], [data-action=\"save-bgm\"]").count() == 0, "서브 화면에 BGM 버튼·도크 없음")
+    check(sub.locator("iframe").count() == 0, "서브 화면에 iframe 없음")
+    check(sub.evaluate("() => typeof window.YT === 'undefined' && typeof window.__ytMock === 'undefined'"), "서브 화면은 YouTube IFrame API를 로드하지 않음")
 
     # --- 인원수 선택 ---
     print("\n[L2] 먹고가기 → 몇 분이서 오셨나요? (1~6명 + 스테퍼 + 최대 20명)")
@@ -631,6 +698,74 @@ def run_local(browser):
     c3 = admin.locator('.kcol-new .kcard', has_text="#003").first
     check("4명" in c3.locator(".kcard-party").inner_text() and "이서준" in c3.locator(".kcard-name").inner_text(), "관리자 칸반 #003 카드 (4명 · 이서준)")
 
+    # --- 호출판 배경음악 설정 (관리자 → 로컬 동기화) ---
+    print("\n[L10b] 통계·설정 — 호출판 배경음악(YouTube) URL 인식 배지 · 토글 · 볼륨 · 저장")
+    admin.click('[data-action="admin-tab"][data-tab="stats"]')
+    admin.wait_for_selector(".stats-grid")
+    check(admin.locator("[data-bgm-section]").count() == 1, "통계·설정에 '호출판 배경음악 (YouTube)' 밴드 존재")
+    check(admin.locator('.bgm-band [data-input="bgm-url"]').count() == 1 and admin.locator('.bgm-band [data-input="bgm-volume"]').count() == 1, "YouTube URL 입력칸 · 볼륨 슬라이더")
+    check(admin.locator('.bgm-band [data-action="save-bgm"]').count() == 1 and admin.locator('.bgm-band [data-action="clear-bgm"]').count() == 1, "저장·호출판에 반영 · 링크 지우기 버튼")
+    check(admin.locator('.bgm-band [data-action="toggle-bgm"]').count() == 1, "ON/OFF 토글")
+    title_txt = " ".join(admin.inner_text(".bgm-band .bgm-title").split())
+    check("호출판 배경음악" in title_txt and "YouTube" in title_txt, "밴드 제목 = 호출판 배경음악 · YouTube", title_txt)
+    check(admin.inner_text(".bgm-band [data-bgm-badge]").strip() == "링크 없음", "빈 상태 배지 = 링크 없음")
+    hint = admin.inner_text(".bgm-band .bgm-hint")
+    check("저작권" in hint and "플레이리스트" in hint and "터치" in hint, "저작권·플레이리스트 권장·터치 안내 문구", hint[:70])
+    # 잘못된 링크 → 경고 배지 + 저장 거부
+    admin.fill('[data-input="bgm-url"]', "https://vimeo.com/123456")
+    admin.wait_for_function("() => { const b = document.querySelector('[data-bgm-badge]'); return b && b.classList.contains('bad'); }", timeout=2000)
+    bad_txt = admin.inner_text(".bgm-band [data-bgm-badge]")
+    check("YouTube 주소만" in bad_txt, "비 YouTube URL → 경고 배지", bad_txt)
+    admin.click('[data-action="save-bgm"]')
+    admin.wait_for_selector(".toast", timeout=3000)
+    check("YouTube 주소만" in admin.inner_text(".toast"), "잘못된 링크 저장 시 오류 토스트", admin.inner_text(".toast"))
+    s0 = get_bgm_state(admin)
+    check(s0["url"] == "" and s0["enabled"] is True and s0["volume"] == 50, "잘못된 링크는 저장되지 않음 (기본값 유지)", str(s0))
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    # 플레이리스트 URL → 배지
+    admin.fill('[data-input="bgm-url"]', BGM_PLAYLIST_URL)
+    admin.wait_for_function("() => { const b = document.querySelector('[data-bgm-badge]'); return b && b.classList.contains('ok') && b.innerText.includes('플레이리스트 인식됨'); }", timeout=2000)
+    check(True, "플레이리스트 URL → '플레이리스트 인식됨' 배지")
+    # 단일 영상 URL → 배지
+    admin.fill('[data-input="bgm-url"]', BGM_VIDEO_URL)
+    admin.wait_for_function("() => { const b = document.querySelector('[data-bgm-badge]'); return b && b.classList.contains('ok') && b.innerText.includes('단일 영상 인식됨'); }", timeout=2000)
+    check(True, "단일 영상 URL → '단일 영상 인식됨' 배지")
+    # 다시 플레이리스트로 + 토글 OFF → ON
+    admin.fill('[data-input="bgm-url"]', BGM_PLAYLIST_URL)
+    check(admin.locator('[data-action="toggle-bgm"]').get_attribute("aria-checked") == "true", "기본 토글 ON")
+    admin.click('[data-action="toggle-bgm"]')
+    admin.wait_for_function("() => document.querySelector('[data-action=\"toggle-bgm\"]').getAttribute('aria-checked') === 'false'", timeout=2000)
+    check(admin.inner_text("[data-bgm-switch-label]").strip() == "OFF", "토글 클릭 → OFF")
+    admin.click('[data-action="toggle-bgm"]')
+    admin.wait_for_function("() => document.querySelector('[data-action=\"toggle-bgm\"]').getAttribute('aria-checked') === 'true'", timeout=2000)
+    check(True, "토글 다시 클릭 → ON")
+    check(admin.input_value('[data-input="bgm-url"]') == BGM_PLAYLIST_URL, "토글 조작 후에도 입력한 URL 유지")
+    # 볼륨 슬라이더 65%
+    admin.evaluate("""() => {
+        const r = document.querySelector('[data-input="bgm-volume"]');
+        r.value = '65'; r.dispatchEvent(new Event('input', { bubbles: true }));
+    }""")
+    check(admin.inner_text("[data-bgm-vol-label]").strip() == "65%", "볼륨 슬라이더 65% 라벨 실시간 반영")
+    admin.click('[data-action="save-bgm"]')
+    wait_text(admin, ".toast", "호출판 배경음악을 저장했습니다", timeout=4000)
+    wait_state(admin, "st.bgmUrl.indexOf('list=PL') !== -1 && st.bgmEnabled === true && st.bgmVolume === 65")
+    s1 = get_bgm_state(admin)
+    check(s1["url"] == BGM_PLAYLIST_URL and s1["enabled"] is True and s1["volume"] == 65, "저장 → state(bgmUrl · bgmEnabled=true · bgmVolume=65) 반영", str(s1))
+    stored_bgm = admin.evaluate("() => { const s = JSON.parse(localStorage.getItem('festival-kiosk-v2')); return { url: s.bgmUrl, enabled: s.bgmEnabled, volume: s.bgmVolume }; }")
+    check(stored_bgm["url"] == BGM_PLAYLIST_URL and stored_bgm["enabled"] is True and stored_bgm["volume"] == 65, "localStorage에 bgmUrl·bgmEnabled·bgmVolume 저장", str(stored_bgm))
+    check(admin.evaluate("() => typeof window.__ytMock === 'undefined' && document.querySelectorAll('#bgm-root iframe').length === 0"), "관리자 화면에서는 YouTube 플레이어를 로드·재생하지 않음 (호출 현황판 전용)")
+    check(admin.evaluate("() => document.getElementById('bgm-root').innerHTML.trim() === ''"), "관리자 화면에는 호출판 BGM 도크가 나타나지 않음")
+    check(admin.inner_text("[data-bgm-badge]").strip() == "플레이리스트 인식됨", "저장 후 배지 유지")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    admin.click('[data-action="admin-tab"][data-tab="orders"]')
+    admin.wait_for_selector(".kanban")
+
     # --- 호출 현황판 ---
     print("\n[L11] 호출 현황판(맘스터치 테마 유지) · 호출 타일에 주문자 이름 · 띵동")
     board.goto(BASE + "/?mode=board")
@@ -639,6 +774,110 @@ def run_local(browser):
     board.wait_for_selector(".view-board", timeout=8000)
     wait_text(board, ".board-pane .bp-body", "#002")
     check(board.locator(".bp-num.waiting").count() == 1 and "제조중" in board.inner_text(".bp-num.making"), "현황판 준비 중 타일 #002 제조중")
+
+    # --- 호출 현황판 BGM 도크 (YouTube IFrame Player 목) ---
+    print("\n[L11-bgm] 호출 현황판 미니 BGM 도크 — 지연 로드 · 1-tap 재생 · 다음/이전 · 음소거 · 덕킹 · 오류 복구")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().ready === true", timeout=8000)
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'blocked'", timeout=4000)
+    check(board.locator("#bgm-root .bgm-dock").count() == 1, "호출 현황판에 BGM 미니 도크 표시")
+    check(board.inner_text("[data-bgm-status]").strip() == "대기 중 · 눌러서 켜기", "자동재생 차단 시 상태 = 대기 중 · 눌러서 켜기", board.inner_text("[data-bgm-status]"))
+    toggle_txt = " ".join(board.inner_text("[data-bgm-toggle]").split())
+    check("음악 켜기" in toggle_txt, "1-tap 버튼 라벨 = 음악 켜기", toggle_txt)
+    check(board.locator("#bgm-root .bgm-prev").is_visible() and board.locator("#bgm-root .bgm-next").is_visible(), "플레이리스트 → 이전/다음 곡 버튼 표시")
+    check("플레이리스트" in board.inner_text("[data-bgm-kind]"), "종류 배지 = 플레이리스트")
+    check(board.locator("#bgm-root iframe.__mock_yt_frame").count() == 1, "YouTube IFrame Player 마운트 (목 iframe 1개)")
+    fbox = board.locator("#bgm-root iframe.__mock_yt_frame").bounding_box()
+    check(fbox is not None and fbox["width"] >= 199 and fbox["height"] >= 111, "플레이어 iframe 최소 200×112로 표시", str(fbox))
+    yt_create = board.evaluate("() => window.__ytMock.last('create')")
+    check(yt_create and yt_create.get("list") == BGM_PLAYLIST_ID and yt_create.get("listType") == "playlist", "YT.Player에 listType=playlist · list ID 전달", str(yt_create))
+    # 레이아웃: 도크가 뷰포트 안 · 번호 타일과 겹치지 않음
+    geom = board.evaluate("""() => {
+        const dock = document.querySelector('[data-bgm-dock]').getBoundingClientRect();
+        const tiles = [...document.querySelectorAll('.bp-num')].map(e => { const r = e.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom }; });
+        const main = document.querySelector('.board-main').getBoundingClientRect();
+        const callPane = document.querySelector('.board-pane.call').getBoundingClientRect();
+        const waitPane = document.querySelector('.board-pane:not(.call)').getBoundingClientRect();
+        return { dock: { l: dock.left, t: dock.top, r: dock.right, b: dock.bottom, w: dock.width, h: dock.height }, tiles,
+                 waitBottom: waitPane.bottom, callBottom: callPane.bottom, vw: innerWidth, vh: innerHeight };
+    }""")
+    dk = geom["dock"]
+    check(dk["l"] >= -0.5 and dk["r"] <= geom["vw"] + 0.5 and dk["b"] <= geom["vh"] + 0.5 and 80 <= dk["h"] <= 145, "BGM 도크가 1280×800 뷰포트 하단 안에 있음", str(dk))
+    overlap = [t for t in geom["tiles"] if not (t["r"] <= dk["l"] or t["l"] >= dk["r"] or t["b"] <= dk["t"] or t["t"] >= dk["b"])]
+    check(len(overlap) == 0, "BGM 도크가 준비중/호출 번호 타일과 겹치지 않음", str(overlap))
+    check(geom["callBottom"] <= dk["t"] + 0.5 and geom["waitBottom"] <= dk["t"] + 0.5, "호출·준비 패널이 도크 위에서 끝나도록 공간 확보", f"wait={geom['waitBottom']:.1f} call={geom['callBottom']:.1f} dockTop={dk['t']:.1f}")
+    check(board.evaluate("() => getComputedStyle(document.querySelector('.board-foot')).display === 'none'"), "BGM 켜짐 시 기존 푸터는 숨김")
+    check("가지러 오세요!" in board.inner_text(".bgm-dock-foot"), "도크에 푸터 문구 표시")
+    no_money_words(board, "호출 현황판(BGM)")
+    check("포장" not in board.inner_text("body"), "현황판에 포장 문구 없음 (BGM 도크 포함)")
+    # 1-tap 음악 켜기 → 재생
+    board.click("#bgm-root [data-action=\"bgm-toggle\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=4000)
+    bg = get_bgm(board)
+    check(bg["playing"] is True and bg["kind"] == "playlist" and bg["listId"] == BGM_PLAYLIST_ID, "음악 켜기 클릭 → 재생 시작 (플레이리스트)", str(bg))
+    check(board.inner_text("[data-bgm-status]").strip() == "재생 중 · 플레이리스트", "재생 중 상태 문구 = 재생 중 · 플레이리스트", board.inner_text("[data-bgm-status]"))
+    check("일시정지" in board.inner_text("[data-bgm-toggle]"), "재생 중 버튼 라벨 = 일시정지")
+    # 일시정지 → 다시 재생
+    board.click("#bgm-root [data-action=\"bgm-toggle\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'paused'", timeout=3000)
+    check("음악 켜기" in board.inner_text("[data-bgm-toggle]") and "일시정지됨" in board.inner_text("[data-bgm-status]"), "일시정지 → 라벨 음악 켜기 · 상태 일시정지됨")
+    board.click("#bgm-root [data-action=\"bgm-toggle\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().playing === true", timeout=3000)
+    check(True, "다시 클릭 → 재생 재개")
+    # 다음 곡 / 이전 곡
+    n0 = board.evaluate("() => window.__ytMock.count('nextVideo')")
+    board.click("#bgm-root [data-action=\"bgm-next\"]")
+    board.wait_for_function("(n) => window.__ytMock.count('nextVideo') > n", arg=n0, timeout=2000)
+    check(True, "다음 곡 버튼 → player.nextVideo()")
+    p0 = board.evaluate("() => window.__ytMock.count('previousVideo')")
+    board.click("#bgm-root [data-action=\"bgm-prev\"]")
+    board.wait_for_function("(n) => window.__ytMock.count('previousVideo') > n", arg=p0, timeout=2000)
+    check(True, "이전 곡 버튼 → player.previousVideo()")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=2000)
+    # 음소거 / 해제
+    board.click("#bgm-root [data-action=\"bgm-mute\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().muted === true", timeout=2000)
+    check(board.evaluate("() => window.__ytMock.count('mute') >= 1") and board.evaluate("() => window.__ytMock.last('setVolume').volume") == 0, "음소거 → player.mute() + 볼륨 0")
+    check(board.locator("#bgm-root [data-bgm-mute]").get_attribute("aria-pressed") == "true", "음소거 버튼 aria-pressed=true")
+    board.click("#bgm-root [data-action=\"bgm-mute\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().muted === false", timeout=2000)
+    check(board.evaluate("() => window.__ytMock.last('setVolume').volume") == 65, "음소거 해제 → 설정 볼륨 65 복귀", str(board.evaluate("() => window.__ytMock.last('setVolume')")))
+    # 띵동! 덕킹: 65 → round(65*0.18)=12 → 1.9초 후 65 복구
+    board.click('.board-top [data-action="test-sound"]')
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().ducked === true", timeout=2000)
+    vol_duck = board.evaluate("() => window.__ytMock.last('setVolume').volume")
+    check(vol_duck == 12, "띵동! 재생 시 BGM 볼륨을 18%로 덕킹 (65 → 12)", str(vol_duck))
+    check(board.evaluate("() => window.__festivalKiosk.getBgm().state === 'playing'"), "덕킹 중에도 재생 상태 유지")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().ducked === false", timeout=4000)
+    board.wait_for_function("() => window.__ytMock.last('setVolume').volume === 65", timeout=2000)
+    check(True, "약 1.9초 후 볼륨 65로 자동 복구")
+    try:
+        board.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    # 임베드 제한(101) → 다음 곡 자동 이동 + 상태 문구 → 재생되면 복귀
+    n1 = board.evaluate("() => window.__ytMock.count('nextVideo')")
+    board.evaluate("() => window.__ytMock.emitError(101)")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().statusOverride.indexOf('임베드 제한 곡') !== -1", timeout=2000)
+    check("임베드 제한 곡 · 다음 곡으로 이동" in board.inner_text("[data-bgm-status]"), "오류 101 → '임베드 제한 곡 · 다음 곡으로 이동' 상태 표시", board.inner_text("[data-bgm-status]"))
+    board.wait_for_function("(n) => window.__ytMock.count('nextVideo') > n", arg=n1, timeout=2000)
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=3000)
+    check(board.inner_text("[data-bgm-status]").strip() == "재생 중 · 플레이리스트", "다음 곡 재생 → 재생 중 상태 복귀")
+    # 연속 오류 상한 5회 — 무한 넘김 방지
+    board.evaluate("() => { window.__ytMock.cfg.autoPlayOnNext = false; }")
+    n2 = board.evaluate("() => window.__ytMock.count('nextVideo')")
+    for _ in range(6):
+        board.evaluate("() => window.__ytMock.emitError(150)")
+        board.wait_for_timeout(40)
+    nv = board.evaluate("() => window.__ytMock.count('nextVideo')") - n2
+    check(nv == 5, "연속 임베드 오류 6회 → 자동 넘김은 5회에서 멈춤", f"nextVideo={nv}")
+    bg_err = get_bgm(board)
+    check("재생 가능한 곡이 없습니다" in bg_err["statusOverride"], "상한 초과 시 '재생 가능한 곡이 없습니다' 안내", bg_err["statusOverride"])
+    check(bg_err["state"] == "error" and bg_err["playing"] is False, "상한 초과 후 재생 중지 · 오류 상태", str(bg_err))
+    # 복구
+    board.evaluate("() => { window.__ytMock.cfg.autoPlayOnNext = true; }")
+    board.click("#bgm-root [data-action=\"bgm-next\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=3000)
+    check(True, "다음 곡 클릭 → 정상 재생 복귀")
     bg_board = board.evaluate("() => getComputedStyle(document.querySelector('.view-board')).backgroundColor")
     bg_call = board.evaluate("() => getComputedStyle(document.querySelector('.board-pane.call')).backgroundColor")
     check(bg_board == "rgb(255, 251, 240)", "호출 현황판 캔버스 = 맘스터치 워밍 크림 #FFFBF0", bg_board)
@@ -670,6 +909,53 @@ def run_local(browser):
     no_secrets_in_page(board, "호출 현황판")
     check_overflow(board, "호출 현황판")
     shot(board, "board.png")
+
+    # --- 호출판 BGM 실시간 설정 변경 (관리자 저장 → 호출 현황판 즉시 반영) ---
+    print("\n[L11b] 호출판 BGM 실시간 동기화 — 볼륨·ON/OFF 변경 → 현황판 도크 즉시 반영")
+    admin.click('[data-action="admin-tab"][data-tab="stats"]')
+    admin.wait_for_selector(".stats-grid")
+    admin.evaluate("""() => {
+        const r = document.querySelector('[data-input="bgm-volume"]');
+        r.value = '40'; r.dispatchEvent(new Event('input', { bubbles: true }));
+    }""")
+    admin.click('[data-action="save-bgm"]')
+    wait_text(admin, ".toast", "호출판 배경음악을 저장했습니다", timeout=4000)
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().volume === 40", timeout=5000)
+    check(board.evaluate("() => window.__ytMock.last('setVolume').volume") == 40, "관리자 볼륨 40 저장 → 호출판 도크 볼륨 실시간 40 반영", str(board.evaluate("() => window.__ytMock.last('setVolume')")))
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    # OFF → 도크 사라지고 재생 중지 · 플레이어 destroy
+    admin.click('[data-action="toggle-bgm"]')
+    admin.click('[data-action="save-bgm"]')
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().mounted === false && document.getElementById('bgm-root').innerHTML === ''", timeout=5000)
+    check(board.locator("[data-bgm-dock]").count() == 0 and board.locator("iframe").count() == 0, "관리자 OFF 저장 → 호출판 도크·플레이어 즉시 제거")
+    check(board.evaluate("() => !document.body.classList.contains('bgm-on')"), "OFF → body.bgm-on 해제")
+    check(board.evaluate("() => window.__ytMock.count('destroy') >= 1"), "OFF → YouTube 플레이어 destroy() 호출")
+    check(board.locator(".board-foot").is_visible() and board.evaluate("() => getComputedStyle(document.querySelector('.board-foot')).display !== 'none'"), "OFF → 기존 푸터와 보드 레이아웃으로 복귀")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+    # 다시 ON + 볼륨 65 → 도크 즉시 재등장 (새 플레이어)
+    admin.click('[data-action="toggle-bgm"]')
+    admin.evaluate("""() => {
+        const r = document.querySelector('[data-input="bgm-volume"]');
+        r.value = '65'; r.dispatchEvent(new Event('input', { bubbles: true }));
+    }""")
+    admin.click('[data-action="save-bgm"]')
+    board.wait_for_function("() => { const b = window.__festivalKiosk.getBgm(); return b.mounted === true && b.ready === true; }", timeout=6000)
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'blocked'", timeout=4000)
+    check(board.locator("#bgm-root [data-bgm-dock]").count() == 1 and get_bgm(board)["volume"] == 65, "관리자 ON 저장 → 호출판 도크 즉시 재등장 · 볼륨 65")
+    check(board.evaluate("() => window.__ytMock.count('create') >= 2"), "ON 재등록 → 새 YouTube 플레이어 생성")
+    board.click("#bgm-root [data-action=\"bgm-toggle\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=4000)
+    check(get_bgm(board)["playing"] is True, "재등장한 도크에서 1-tap 재생 → 재생 중")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
 
     # --- 메뉴·품절 ---
     print("\n[L12] 메뉴·품절 탭 · 사진 미리보기 · 품절 토글 즉시 저장 · 메뉴 추가")
@@ -754,6 +1040,15 @@ def run_local(browser):
     check("로컬 모드 · Supabase 미연결" in admin.inner_text(".supa-status"), "Supabase 카드 상태 = 로컬 모드 · Supabase 미연결")
     check(admin.locator('.supa-card [data-input="supa-url"]').count() == 1 and admin.locator('.supa-card [data-input="supa-key"]').count() == 1, "URL·Anon Key 입력칸")
     check(admin.locator('.supa-card [data-action="supa-test"]').count() == 1 and admin.locator('.supa-card [data-action="supa-disconnect"]').count() == 1, "연결 테스트 · 연결 해제 버튼")
+    # --- v4: 호출판 배경음악 밴드 (저장된 설정 표시) ---
+    bgb = admin.locator("[data-bgm-section]")
+    check(bgb.count() == 1 and bgb.is_visible(), "통계·설정에 호출판 배경음악 밴드 표시")
+    check(admin.input_value('[data-input="bgm-url"]') == BGM_PLAYLIST_URL, "저장된 YouTube 플레이리스트 URL 표시")
+    check(admin.locator("[data-bgm-badge].ok").count() == 1 and admin.inner_text("[data-bgm-badge]").strip() == "플레이리스트 인식됨", "배지 = 플레이리스트 인식됨 (ok)")
+    check(admin.inner_text("[data-bgm-vol-label]").strip() == "65%" and admin.locator('[data-action="toggle-bgm"]').get_attribute("aria-checked") == "true", "볼륨 65% · 토글 ON 상태 표시")
+    bb = bgb.bounding_box()
+    check(bb is not None and bb["y"] + bb["height"] <= 800, f"호출판 배경음악 밴드가 1280×800 스크린샷 안에 보임 (bottom={bb['y'] + bb['height']:.0f})")
+    check(admin.locator(".bgm-band .bgm-title").evaluate("el => getComputedStyle(el).color") == "rgb(0, 0, 0)" and admin.locator(".bgm-band [data-action=\"save-bgm\"]").evaluate("el => getComputedStyle(el).backgroundColor") == "rgb(0, 0, 0)", "배경음악 밴드도 무신사 검정·흰색 모노크롬")
     no_secrets_in_page(admin, "통계·설정")
     check_overflow(admin, "관리자 통계·설정")
     shot(admin, "admin-stats.png")
@@ -1093,6 +1388,7 @@ def run_supabase(browser):
     ctx = browser.new_context(viewport=VIEWPORT, locale="ko-KR")
     ctx.route("**/config.js", lambda route: route.fulfill(status=200, content_type="application/javascript", body=MOCK_CONFIG_JS))
     ctx.route("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/**", lambda route: route.fulfill(status=200, content_type="application/javascript", body=mock_body))
+    install_yt_mock(ctx)
 
     sub = ctx.new_page()
     admin = ctx.new_page()
@@ -1249,6 +1545,69 @@ def run_supabase(browser):
     check([s["value"] for s in db["kiosk_settings"] if s["key"] == "booth_name"] == ["Se0pi 부스"], "kiosk_settings.booth_name 저장")
     wait_text(sub, ".welcome-title", "Se0pi 부스", timeout=4000)
     check(True, "Realtime UPDATE → 서브 환영 화면 부스 이름 실시간 반영")
+    try:
+        admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
+    except Exception:
+        pass
+
+    # --- 호출판 배경음악 (kiosk_settings key/value · SQL 변경 없이 동작) ---
+    print("\n[M8b] 호출판 배경음악 — kiosk_settings key/value 저장 · Realtime으로 호출판 즉시 반영")
+    admin.fill('[data-input="bgm-url"]', BGM_VIDEO_URL)
+    admin.evaluate("""() => {
+        const r = document.querySelector('[data-input="bgm-volume"]');
+        r.value = '55'; r.dispatchEvent(new Event('input', { bubbles: true }));
+    }""")
+    admin.click('[data-action="save-bgm"]')
+    wait_text(admin, ".toast", "호출판 배경음악을 저장했습니다", timeout=5000)
+    db = mock_db(admin)
+    smap = {s["key"]: s["value"] for s in db["kiosk_settings"]}
+    check(smap.get("bgm_url") == BGM_VIDEO_URL and smap.get("bgm_enabled") == "1" and smap.get("bgm_volume") == "55", "kiosk_settings에 bgm_url · bgm_enabled='1' · bgm_volume='55' 행 저장 (새 컬럼 없음)", str({k: smap.get(k) for k in ("bgm_url", "bgm_enabled", "bgm_volume")}))
+    check(all(set(r.keys()) <= {"key", "value", "updated_at"} for r in db["kiosk_settings"]), "kiosk_settings 행은 key/value/updated_at 만 사용 (스키마 변경 불필요)")
+    board.wait_for_function("() => { const b = window.__festivalKiosk.getBgm(); return b.mounted === true && b.ready === true && b.kind === 'video' && b.videoId === 'dQw4w9WgXcQ'; }", timeout=8000)
+    bg = get_bgm(board)
+    check(bg["kind"] == "video" and bg["videoId"] == BGM_VIDEO_ID and bg["volume"] == 55, "호출판 Realtime 반영: 단일 영상 · 볼륨 55", str(bg))
+    check(board.locator("#bgm-root [data-bgm-dock].single").count() == 1, "단일 영상 → single 도크")
+    check(board.locator("#bgm-root .bgm-prev").is_hidden() and board.locator("#bgm-root .bgm-next").is_hidden(), "단일 영상에서는 이전/다음 곡 버튼 숨김")
+    vcreate = board.evaluate("() => window.__ytMock.last('create')")
+    check(vcreate.get("videoId") == BGM_VIDEO_ID and vcreate.get("loop") == 1 and vcreate.get("playlist") == BGM_VIDEO_ID, "YT.Player 단일 영상: videoId + loop=1 · playlist=videoId", str(vcreate))
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'blocked'", timeout=4000)
+    check(board.inner_text("[data-bgm-status]").strip() == "대기 중 · 눌러서 켜기", "호출판 상태 = 대기 중 · 눌러서 켜기")
+    board.click("#bgm-root [data-action=\"bgm-toggle\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=4000)
+    check(board.inner_text("[data-bgm-status]").strip() == "재생 중 · 단일 영상", "1-tap 재생 → 재생 중 · 단일 영상", board.inner_text("[data-bgm-status]"))
+    nv0 = board.evaluate("() => window.__ytMock.count('nextVideo')")
+    board.evaluate("() => window.__ytMock.emitError(150)")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'error'", timeout=2000)
+    check("외부 재생이 제한" in board.inner_text("[data-bgm-status]"), "단일 영상 오류 150 → '이 영상은 외부 재생이 제한됩니다' 안내", board.inner_text("[data-bgm-status]"))
+    check(board.evaluate("() => window.__ytMock.count('nextVideo')") == nv0, "단일 영상 오류 시 자동 다음 곡 넘김 없음")
+    # 관리자에서 플레이리스트로 변경 → 호출판 도크 즉시 교체
+    admin.fill('[data-input="bgm-url"]', BGM_PLAYLIST_URL)
+    admin.click('[data-action="save-bgm"]')
+    board.wait_for_function("(id) => { const b = window.__festivalKiosk.getBgm(); return b.mounted === true && b.kind === 'playlist' && b.listId === id && b.ready === true; }", arg=BGM_PLAYLIST_ID, timeout=8000)
+    check(board.locator("#bgm-root [data-bgm-dock].single").count() == 0 and board.locator("#bgm-root .bgm-next").is_visible(), "플레이리스트로 변경 → 도크 교체 · 다음 곡 버튼 표시")
+    check(board.evaluate("() => window.__ytMock.count('destroy') >= 1"), "URL 변경 시 이전 플레이어 destroy()")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'blocked'", timeout=4000)
+    board.click("#bgm-root [data-action=\"bgm-toggle\"]")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().state === 'playing'", timeout=4000)
+    check(board.inner_text("[data-bgm-status]").strip() == "재생 중 · 플레이리스트", "새 플레이리스트 1-tap 재생")
+    # 관리자 OFF → Realtime으로 도크 제거
+    admin.click('[data-action="toggle-bgm"]')
+    admin.click('[data-action="save-bgm"]')
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().mounted === false", timeout=6000)
+    check(board.locator("[data-bgm-dock]").count() == 0, "관리자 OFF → Realtime으로 호출판 도크 제거")
+    db = mock_db(admin); smap = {s["key"]: s["value"] for s in db["kiosk_settings"]}
+    check(smap.get("bgm_enabled") == "0", "kiosk_settings.bgm_enabled = '0'")
+    # 다시 ON → 도크 재등장 → 링크 지우기
+    admin.click('[data-action="toggle-bgm"]')
+    admin.click('[data-action="save-bgm"]')
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().mounted === true", timeout=6000)
+    check(True, "관리자 다시 ON → 도크 재등장")
+    admin.click('[data-action="clear-bgm"]')
+    wait_text(admin, ".toast", "호출판 배경음악 링크를 지웠습니다", timeout=5000)
+    db = mock_db(admin); smap = {s["key"]: s["value"] for s in db["kiosk_settings"]}
+    check(smap.get("bgm_url") == "", "링크 지우기 → kiosk_settings.bgm_url = ''")
+    board.wait_for_function("() => window.__festivalKiosk.getBgm().mounted === false && document.getElementById('bgm-root').innerHTML === ''", timeout=5000)
+    check(board.locator("[data-bgm-dock]").count() == 0, "링크 지우기 → 호출판 도크 즉시 제거 (Realtime)")
     try:
         admin.wait_for_function("() => !document.querySelector('.toast')", timeout=4000)
     except Exception:
